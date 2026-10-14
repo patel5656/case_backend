@@ -46,6 +46,23 @@ const generateUniqueCaseNumber = async (txOrPrisma: any, category: string = 'NIW
   return caseNumber;
 };
 
+export const formatCaseResponse = (caseItem: any) => {
+  if (!caseItem) return caseItem;
+  let workflowTasks = null;
+  if (caseItem.notes) {
+    try {
+      const parsed = JSON.parse(caseItem.notes);
+      if (parsed?.workflowTasks && Array.isArray(parsed.workflowTasks)) {
+        workflowTasks = parsed.workflowTasks;
+      }
+    } catch {}
+  }
+  return {
+    ...caseItem,
+    workflowTasks
+  };
+};
+
 export const getCases = async (req: Request, res: Response) => {
   const user = (req as any).user;
   const userEmail = user?.email || '';
@@ -124,7 +141,7 @@ export const getCases = async (req: Request, res: Response) => {
       orderBy: { lastUpdated: 'desc' }
     });
 
-    return res.json({ success: true, data: cases });
+    return res.json({ success: true, data: cases.map(formatCaseResponse) });
   } catch (error: any) {
     console.error('[CASE DEBUG] Error in getCases:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to fetch cases' });
@@ -153,7 +170,7 @@ export const getMyCase = async (req: AuthenticatedRequest, res: Response) => {
       if (!fallbackCase) {
         return res.status(404).json({ success: false, error: 'No case found' });
       }
-      return res.json({ success: true, data: fallbackCase });
+      return res.json({ success: true, data: formatCaseResponse(fallbackCase) });
     }
 
     // Find the most recent case for this client
@@ -183,7 +200,7 @@ export const getMyCase = async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
-    return res.json({ success: true, data: myCase });
+    return res.json({ success: true, data: formatCaseResponse(myCase) });
   } catch (error: any) {
     console.error('Error in getMyCase:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -213,7 +230,7 @@ export const getCaseById = async (req: AuthenticatedRequest, res: Response) => {
       return res.status(404).json({ success: false, error: 'Case not found' });
     }
 
-    return res.json({ success: true, data: caseItem });
+    return res.json({ success: true, data: formatCaseResponse(caseItem) });
   } catch (error: any) {
     console.error('Error in getCaseById:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -343,7 +360,8 @@ export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
       premiumProcessing,
       dhanasarProngs,
       eb1aCriteria,
-      notes
+      notes,
+      workflowTasks
     } = req.body;
 
     const updateData: any = {};
@@ -358,7 +376,23 @@ export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
     if (premiumProcessing !== undefined) updateData.premiumProcessing = Boolean(premiumProcessing);
     if (dhanasarProngs !== undefined) updateData.dhanasarProngs = dhanasarProngs;
     if (eb1aCriteria !== undefined) updateData.eb1aCriteria = eb1aCriteria;
-    if (notes !== undefined) updateData.notes = notes;
+    if (workflowTasks !== undefined && Array.isArray(workflowTasks)) {
+      let existingNotesObj: any = {};
+      if (existing.notes) {
+        try {
+          existingNotesObj = JSON.parse(existing.notes);
+        } catch {
+          existingNotesObj = { rawNotes: existing.notes };
+        }
+      }
+      updateData.notes = JSON.stringify({
+        ...existingNotesObj,
+        workflowTasks,
+        lastUpdated: new Date().toISOString()
+      });
+    } else if (notes !== undefined) {
+      updateData.notes = notes;
+    }
 
     const updated = await prisma.case.update({
       where: { id: existing.id },
@@ -372,7 +406,7 @@ export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
       }
     });
 
-    return res.json({ success: true, data: updated });
+    return res.json({ success: true, data: formatCaseResponse(updated) });
   } catch (error: any) {
     console.error('Error in updateCase:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -419,7 +453,7 @@ export const updateStage = async (req: AuthenticatedRequest, res: Response) => {
       }
     });
 
-    return res.json({ success: true, data: updatedCase });
+    return res.json({ success: true, data: formatCaseResponse(updatedCase) });
   } catch (error: any) {
     console.error('Error in updateStage:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -595,5 +629,91 @@ export const createRecommender = async (req: AuthenticatedRequest, res: Response
   } catch (error: any) {
     console.error('Error in createRecommender:', error);
     return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+export const updateWorkflowTasks = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { workflowTasks, stageGroups, tasks, currentStage } = req.body;
+
+    const tasksToSave = workflowTasks || stageGroups || tasks;
+    if (!tasksToSave || !Array.isArray(tasksToSave)) {
+      return res.status(400).json({ success: false, error: 'workflowTasks must be an array of stage groups' });
+    }
+
+    const existing = await prisma.case.findFirst({
+      where: {
+        OR: [{ id }, { caseNumber: id }]
+      },
+      include: { client: true }
+    });
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Case not found' });
+    }
+
+    // Role-based authorization:
+    // If client: verify that logged-in user owns this case
+    if (req.user?.role === 'client') {
+      const clientRecord = await prisma.client.findUnique({
+        where: { email: req.user.email }
+      });
+      if (!clientRecord || existing.clientId !== clientRecord.id) {
+        return res.status(403).json({ success: false, error: 'Unauthorized: You can only update tasks for your own case' });
+      }
+    } else {
+      // Staff roles: superadmin, admin, writer, reviewer are allowed
+      const allowedRoles = ['superadmin', 'admin', 'writer', 'reviewer'];
+      if (!req.user?.role || !allowedRoles.includes(req.user.role.toLowerCase())) {
+        return res.status(403).json({ success: false, error: 'Unauthorized: Insufficient permissions' });
+      }
+    }
+
+    // Parse existing notes to preserve other metadata if present
+    let existingNotesObj: any = {};
+    if (existing.notes) {
+      try {
+        existingNotesObj = JSON.parse(existing.notes);
+      } catch {
+        existingNotesObj = { rawNotes: existing.notes };
+      }
+    }
+
+    const updatedNotes = JSON.stringify({
+      ...existingNotesObj,
+      workflowTasks: tasksToSave,
+      lastUpdated: new Date().toISOString()
+    });
+
+    const updatePayload: any = {
+      notes: updatedNotes
+    };
+
+    if (currentStage !== undefined && !isNaN(Number(currentStage))) {
+      updatePayload.currentStage = Number(currentStage);
+    }
+
+    const updated = await prisma.case.update({
+      where: { id: existing.id },
+      data: updatePayload,
+      include: {
+        client: true,
+        documents: true,
+        recommenders: true,
+        payments: true,
+        messages: true
+      }
+    });
+
+    return res.json({ 
+      success: true, 
+      data: formatCaseResponse(updated), 
+      workflowTasks: tasksToSave, 
+      message: 'Workflow tasks updated successfully' 
+    });
+  } catch (error: any) {
+    console.error('Error in updateWorkflowTasks:', error);
+    return res.status(500).json({ success: false, error: error.message || 'Failed to update workflow tasks' });
   }
 };
