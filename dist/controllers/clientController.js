@@ -22,7 +22,9 @@ const createClientSchema = z.object({
     passportNumber: z.string().optional().nullable().transform(val => val || null),
     clientCategory: z.string().optional().nullable().transform(val => val || null),
     notes: z.string().optional().nullable().transform(val => val || null),
-    password: z.string().optional().nullable().transform(val => (val && val.length >= 6) ? val : "password123")
+    password: z.string().optional().nullable().transform(val => (val && val.length >= 6) ? val : "password123"),
+    assignedWriter: z.string().optional().nullable(),
+    assignedReviewer: z.string().optional().nullable()
 });
 export const getClients = async (req, res) => {
     const user = req.user;
@@ -30,6 +32,9 @@ export const getClients = async (req, res) => {
     const userRole = user?.role;
     try {
         const clients = await prisma.client.findMany({
+            include: {
+                cases: true
+            },
             orderBy: { createdAt: 'desc' }
         });
         // Admins and Superadmins have full visibility of all clients in the directory
@@ -43,15 +48,19 @@ export const getClients = async (req, res) => {
             });
         }
         const mappedClients = filteredClients.map(client => {
-            // Log fetched counts internally for debugging only (Requirement 7)
-            console.log(`[CLIENT DEBUG] Client: ${client.name} (${client.id}), Citations: ${client.citationsCount}, Papers: ${client.publicationsCount}, Patents: ${client.patentsCount}`);
+            const activeCase = client.cases && client.cases.length > 0 ? client.cases[0] : null;
             return {
                 ...client,
                 clientId: client.id,
                 fullName: client.name,
                 citationCount: client.citationsCount,
                 paperCount: client.publicationsCount,
-                patentCount: client.patentsCount
+                patentCount: client.patentsCount,
+                assignedWriter: activeCase?.assignedWriter || 'Not Assigned',
+                assignedReviewer: activeCase?.assignedReviewer || 'Senior Reviewer',
+                caseNumber: activeCase?.caseNumber || null,
+                caseId: activeCase?.id || null,
+                currentStage: activeCase?.currentStage || 1
             };
         });
         return res.json({ success: true, data: mappedClients });
@@ -120,12 +129,14 @@ export const createClient = async (req, res) => {
                     counter++;
                 }
             }
-            await tx.case.create({
+            const createdCase = await tx.case.create({
                 data: {
                     caseNumber,
                     clientId: client.id,
                     petitionCategory: 'EB-2 NIW',
                     fieldCategory: result.data.currentField || 'Proposed Endeavor',
+                    assignedWriter: result.data.assignedWriter || 'Petition Drafter 1',
+                    assignedReviewer: result.data.assignedReviewer || 'David Miller, Esq.',
                     riskLevel: 'medium',
                     targetFilingDate: '2026-12-31',
                     uscisServiceCenter: 'Nebraska (NSC)',
@@ -134,7 +145,13 @@ export const createClient = async (req, res) => {
                     notes: 'Auto-initialized case for client'
                 }
             });
-            return client;
+            return {
+                ...client,
+                assignedWriter: createdCase.assignedWriter,
+                assignedReviewer: createdCase.assignedReviewer,
+                caseNumber: createdCase.caseNumber,
+                caseId: createdCase.id
+            };
         });
         const mapped = {
             ...newClient,
