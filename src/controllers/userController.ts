@@ -100,7 +100,7 @@ export const updateAdmin = async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, error: 'Validation Failed', details: result.error.errors });
   }
 
-  const { name, email, password, status } = result.data;
+  const { name, email, password, role, status } = result.data;
 
   try {
     const user = await prisma.user.findUnique({ where: { id } });
@@ -118,6 +118,7 @@ export const updateAdmin = async (req: Request, res: Response) => {
     const updateData: any = {};
     if (name) updateData.name = name;
     if (email) updateData.email = email;
+    if (role) updateData.role = role;
     if (password && password.trim().length >= 6) {
       updateData.password = await bcrypt.hash(password, 10);
     }
