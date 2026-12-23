@@ -82,3 +82,20 @@ export const sanitizeIncomingStaffNotes = (incoming: string | null | undefined):
   }
   return incoming;
 };
+
+const REVIEW_META_KEYS = ['latestReview', 'reviewHistory', 'redlineDrafts', 'reviewMeta'];
+
+/**
+ * True when the incoming notes value is review-workbench metadata serialized as JSON
+ * (e.g. {"latestReview":…,"reviewHistory":[…]}). Reviews live in the Review tables; this payload must
+ * never be stored as Case.notes, so callers drop it instead of letting it become "staff notes".
+ */
+export const isReviewMetadataPayload = (incoming: unknown): boolean => {
+  if (typeof incoming !== 'string') return false;
+  const t = incoming.trim();
+  if (!t.startsWith('{')) return false;
+  try {
+    const obj = JSON.parse(t);
+    return !!obj && typeof obj === 'object' && !Array.isArray(obj) && REVIEW_META_KEYS.some(k => k in obj);
+  } catch { return false; }
+};

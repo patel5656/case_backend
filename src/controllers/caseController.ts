@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { WORKFLOW_STAGE_COUNT } from '../config/workflow.js';
 import { isAdminRole } from '../config/permissions.js';
 import { findCaseByRef, getCaseAccess, namesMatch, isUnassigned } from '../services/accessService.js';
-import { parseNotes, applyNotesUpdate, sanitizeIncomingStaffNotes } from '../services/notesService.js';
+import { parseNotes, applyNotesUpdate, sanitizeIncomingStaffNotes, isReviewMetadataPayload } from '../services/notesService.js';
 import { checkStageTransition } from '../services/reviewGateService.js';
 import { writeAudit } from '../services/auditService.js';
 import { requestBaseUrl, withSignedUrl } from '../services/fileAccessService.js';
@@ -31,7 +31,34 @@ const createCaseSchema = z.object({
     v => (typeof v === 'string' ? (v.trim() === '' ? undefined : v.trim()) : v),
     z.string().max(50).optional().nullable()
   ),
-  notes: z.string().optional().nullable()
+  notes: z.string().optional().nullable(),
+  allowDuplicate: z.boolean().optional().default(false)
+});
+
+const priorityField = z.preprocess(
+  v => (typeof v === 'string' ? (v.trim() === '' ? undefined : CASE_PRIORITIES.find(p => p.toLowerCase() === v.trim().toLowerCase()) ?? v) : v),
+  z.enum(CASE_PRIORITIES).optional().nullable()
+);
+const nullableName = z.string().trim().max(100).optional().nullable();
+
+// Only the fields updateCase actually applies are validated; unknown keys are ignored (as before).
+const updateCaseSchema = z.object({
+  petitionCategory: z.string().trim().min(2).max(100).optional(),
+  fieldCategory: z.string().trim().min(2).max(255).optional(),
+  currentStage: z.any().optional(),
+  assignedWriter: nullableName,
+  assignedReviewer: nullableName,
+  riskLevel: z.enum(['low', 'medium', 'high']).optional(),
+  targetFilingDate: z.string().trim().max(50).optional().nullable(),
+  uscisServiceCenter: z.enum(['Nebraska (NSC)', 'Texas (TSC)']).optional(),
+  premiumProcessing: z.boolean().optional(),
+  dhanasarProngs: z.union([z.record(z.any()), z.array(z.any())]).optional().nullable(),
+  eb1aCriteria: z.union([z.record(z.any()), z.array(z.any())]).optional().nullable(),
+  notes: z.string().max(200000).optional().nullable(),
+  workflowTasks: z.array(z.any()).max(500).optional().nullable(),
+  overrideReviewGate: z.boolean().optional(),
+  status: z.preprocess(v => (typeof v === 'string' ? v.trim() : v), z.string().min(1).max(50)).optional(),
+  priority: priorityField
 });
 
 const updateStageSchema = z.object({
@@ -67,12 +94,34 @@ const generateUniqueCaseNumber = async (txOrPrisma: any, category: string = 'NIW
  * a JSON envelope, see notesService); workflow data is exposed separately as `workflowTasks`.
  * Clients never receive internal staff notes.
  */
-export const formatCaseResponse = (caseItem: any, viewerRole?: string, baseUrl?: string) => {
+const CLIENT_PII_FIELDS = ['dateOfBirth', 'address', 'passportNumber', 'notes'] as const;
+
+/**
+ * Embedded client PII (passport, date of birth, address, internal notes) is only returned to
+ * administrators, the writer/reviewer assigned to the case, and (minus internal notes) the client
+ * themself. Staff who can merely *view* an unassigned case, and any unknown viewer, get it nulled.
+ */
+const shapeEmbeddedClient = (client: any, caseItem: any, viewerRole?: string, viewerName?: string) => {
+  if (!client || typeof client !== 'object') return client;
+  const role = (viewerRole || '').toLowerCase();
+  const assigned =
+    (role === 'writer' && namesMatch(caseItem.assignedWriter, viewerName)) ||
+    (role === 'reviewer' && namesMatch(caseItem.assignedReviewer, viewerName));
+  const out: any = { ...client };
+  if (isAdminRole(role) || assigned) return out;
+  // The client's own record: own details are fine, internal staff notes never.
+  const hide = role === 'client' ? (['notes'] as const) : CLIENT_PII_FIELDS;
+  for (const f of hide) if (f in out) out[f] = null;
+  return out;
+};
+
+export const formatCaseResponse = (caseItem: any, viewerRole?: string, baseUrl?: string, viewerName?: string) => {
   if (!caseItem) return caseItem;
   const parsed = parseNotes(caseItem.notes);
   const isClient = (viewerRole || '').toLowerCase() === 'client';
   return {
     ...caseItem,
+    ...(caseItem.client ? { client: shapeEmbeddedClient(caseItem.client, caseItem, viewerRole, viewerName) } : {}),
     notes: isClient ? null : (parsed.staffNotes || null),
     workflowTasks: parsed.workflowTasks,
     // Local upload links are signed per response so documents embedded in case payloads stay viewable.
@@ -106,9 +155,11 @@ export const getCases = async (req: Request, res: Response) => {
       const client = await prisma.client.findUnique({
         where: { email: userEmail }
       });
-      if (client) {
-        whereClause.clientId = client.id;
+      if (!client) {
+        // A client login with no Client record must never fall through to the firm-wide list.
+        return res.json({ success: true, data: [] });
       }
+      whereClause.clientId = client.id;
     } else if (userRole === 'writer') {
       whereClause.OR = [{ assignedWriter: user?.name }, { assignedWriter: null }, { assignedWriter: '' }];
     } else if (userRole === 'reviewer') {
@@ -165,7 +216,7 @@ export const getCases = async (req: Request, res: Response) => {
 
     // Exact-name filter in code as well (DB collation may be loose); admins/clients unaffected.
     const visible = cases.filter((c: any) => userRole === 'client' || canViewCase({ name: user?.name || '', role: userRole }, c));
-    return res.json({ success: true, data: visible.map((c: any) => formatCaseResponse(c, userRole, requestBaseUrl(req))) });
+    return res.json({ success: true, data: visible.map((c: any) => formatCaseResponse(c, userRole, requestBaseUrl(req), user?.name)) });
   } catch (error: any) {
     console.error('[CASE DEBUG] Error in getCases:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to fetch cases' });
@@ -186,15 +237,8 @@ export const getMyCase = async (req: AuthenticatedRequest, res: Response) => {
     });
 
     if (!client) {
-      // Fallback to latest case in database if client profile has matching user
-      const fallbackCase = await prisma.case.findFirst({
-        include: { client: true, documents: true, recommenders: true, payments: true, messages: true },
-        orderBy: { lastUpdated: 'desc' }
-      });
-      if (!fallbackCase) {
-        return res.status(404).json({ success: false, error: 'No case found' });
-      }
-      return res.json({ success: true, data: formatCaseResponse(fallbackCase, req.user?.role, requestBaseUrl(req)) });
+      // No Client record for this login: never fall back to somebody else's case.
+      return res.status(404).json({ success: false, error: 'No client profile is linked to this account' });
     }
 
     // Find the most recent case for this client
@@ -224,7 +268,7 @@ export const getMyCase = async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
-    return res.json({ success: true, data: formatCaseResponse(myCase, req.user?.role, requestBaseUrl(req)) });
+    return res.json({ success: true, data: formatCaseResponse(myCase, req.user?.role, requestBaseUrl(req), req.user?.name) });
   } catch (error: any) {
     console.error('Error in getMyCase:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -271,7 +315,7 @@ export const getCaseById = async (req: AuthenticatedRequest, res: Response) => {
       return res.status(403).json({ success: false, error: 'Forbidden: You do not have access to this case' });
     }
 
-    return res.json({ success: true, data: formatCaseResponse(caseItem, userRole, requestBaseUrl(req)) });
+    return res.json({ success: true, data: formatCaseResponse(caseItem, userRole, requestBaseUrl(req), req.user?.name) });
   } catch (error: any) {
     console.error('Error in getCaseById:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -297,8 +341,10 @@ export const createCase = async (req: AuthenticatedRequest, res: Response) => {
     title,
     priority,
     status,
-    notes
+    allowDuplicate
   } = result.data;
+  // Review-workbench metadata must never become Case.notes.
+  const notes = isReviewMetadataPayload(result.data.notes) ? null : result.data.notes;
 
   try {
     const client = await prisma.client.findUnique({ where: { id: clientId } });
@@ -306,17 +352,22 @@ export const createCase = async (req: AuthenticatedRequest, res: Response) => {
       return res.status(404).json({ success: false, error: 'Client not found' });
     }
 
-    // Deduplication check: if client already has an active auto-initialized case, update it instead of creating a duplicate!
-    const existingAutoCase = await prisma.case.findFirst({
-      where: {
-        clientId,
-        OR: [
-          { notes: 'Auto-initialized case for client' },
-          { petitionCategory: petitionCategory || 'EB-2 NIW' }
-        ]
-      },
-      orderBy: { lastUpdated: 'desc' }
-    });
+    // Deduplication: only an untouched, auto-initialized placeholder case (created when a client was
+    // registered / first opened the portal) is claimed and filled in. A real case is never overwritten.
+    const clientCases: any[] = await prisma.case.findMany({ where: { clientId }, orderBy: { lastUpdated: 'desc' } });
+    const existingAutoCase = clientCases.find(c =>
+      typeof c.notes === 'string' && c.notes.startsWith('Auto-initialized case for client') && c.currentStage === 1) || null;
+
+    if (!existingAutoCase && !allowDuplicate) {
+      const sameCategory = clientCases.find(c => c.petitionCategory === (petitionCategory || 'EB-2 NIW'));
+      if (sameCategory) {
+        return res.status(409).json({
+          success: false,
+          error: 'This client already has a ' + sameCategory.petitionCategory + ' case (' + sameCategory.caseNumber + '). Send allowDuplicate: true to create another one.',
+          existingCaseNumber: sameCategory.caseNumber
+        });
+      }
+    }
 
     if (existingAutoCase) {
       const updatedCase = await prisma.case.update({
@@ -330,7 +381,8 @@ export const createCase = async (req: AuthenticatedRequest, res: Response) => {
           targetFilingDate: targetFilingDate !== undefined ? targetFilingDate : existingAutoCase.targetFilingDate,
           uscisServiceCenter: uscisServiceCenter || existingAutoCase.uscisServiceCenter,
           premiumProcessing: premiumProcessing !== undefined ? Boolean(premiumProcessing) : existingAutoCase.premiumProcessing,
-          notes: notes || existingAutoCase.notes,
+          // the placeholder marker is dropped so this case is now a real one and can never be re-claimed
+          notes: notes || null,
           ...(title ? { title } : {}),
           ...(priority ? { priority } : {}),
           ...(status ? { status } : {})
@@ -429,11 +481,22 @@ export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
       return res.status(403).json({ success: false, error: 'Forbidden: you are not assigned to this case' });
     }
 
+    const parsedBody = updateCaseSchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      return res.status(400).json({ success: false, error: 'Validation Failed', details: parsedBody.error.errors.map(e => ({ field: e.path.join('.'), message: e.message })) });
+    }
     const {
       petitionCategory, fieldCategory, currentStage, assignedWriter, assignedReviewer,
       riskLevel, targetFilingDate, uscisServiceCenter, premiumProcessing, dhanasarProngs,
-      eb1aCriteria, notes, workflowTasks, overrideReviewGate
-    } = req.body;
+      eb1aCriteria, workflowTasks, overrideReviewGate
+    } = parsedBody.data;
+    let notes = parsedBody.data.notes;
+    const warnings: string[] = [];
+    if (notes !== undefined && isReviewMetadataPayload(notes)) {
+      // Review metadata belongs in the Review/ReviewNote tables; never store it as staff notes.
+      notes = undefined;
+      warnings.push('notes ignored: review metadata is stored through /api/reviews, not Case.notes');
+    }
 
     if (!access.admin) {
       const changesAssignment =
@@ -468,8 +531,8 @@ export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
     if (premiumProcessing !== undefined) updateData.premiumProcessing = Boolean(premiumProcessing);
     if (dhanasarProngs !== undefined) updateData.dhanasarProngs = dhanasarProngs;
     if (eb1aCriteria !== undefined) updateData.eb1aCriteria = eb1aCriteria;
-    if (req.body.status !== undefined) updateData.status = req.body.status;
-    if (req.body.priority !== undefined) updateData.priority = req.body.priority;
+    if (parsedBody.data.status !== undefined) updateData.status = parsedBody.data.status;
+    if (parsedBody.data.priority !== undefined && parsedBody.data.priority !== null) updateData.priority = parsedBody.data.priority;
 
     const notesUpdate: { staffNotes?: string; workflowTasks?: any[] } = {};
     if (workflowTasks !== undefined && Array.isArray(workflowTasks)) notesUpdate.workflowTasks = workflowTasks;
@@ -485,7 +548,7 @@ export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
       void writeAudit('CASE_NOTES_UPDATED', user.email, `Case ${existing.caseNumber}: staff notes updated`);
     }
 
-    return res.json({ success: true, data: formatCaseResponse(updated, user.role, requestBaseUrl(req)) });
+    return res.json({ success: true, data: formatCaseResponse(updated, user.role, requestBaseUrl(req), user.name), ...(warnings.length ? { warnings } : {}) });
   } catch (error: any) {
     if (error?.message === 'CONCURRENT_UPDATE') {
       return res.status(409).json({ success: false, error: 'The case was modified at the same time. Please retry.' });
@@ -536,7 +599,7 @@ export const updateStage = async (req: AuthenticatedRequest, res: Response) => {
 
     const updatedCase = await prisma.case.update({ where: { id: existing.id }, data: updateData, include: CASE_INCLUDE });
     void writeAudit('CASE_STAGE_CHANGED', user.email, `Case ${existing.caseNumber}: stage ${existing.currentStage} -> ${stageNum}`);
-    return res.json({ success: true, data: formatCaseResponse(updatedCase, user.role, requestBaseUrl(req)) });
+    return res.json({ success: true, data: formatCaseResponse(updatedCase, user.role, requestBaseUrl(req), user.name) });
   } catch (error: any) {
     console.error('Error in updateStage:', error);
     return res.status(500).json({ success: false, error: 'Failed to update stage' });
@@ -732,6 +795,9 @@ export const createRecommender = async (req: AuthenticatedRequest, res: Response
           error: 'Forbidden: You are not authorized to submit recommenders for this case'
         });
       }
+    } else if (!(await getCaseAccess(req.user!, caseItem)).staff) {
+      // writers/reviewers may only modify recommenders on cases they are assigned to
+      return res.status(403).json({ success: false, error: 'Forbidden: you are not assigned to this case' });
     }
 
     // 3. Normalize input: support single recommender or bulk array
@@ -875,6 +941,10 @@ export const getRecommendersByCase = async (req: AuthenticatedRequest, res: Resp
       }
     }
 
+    if (userRole !== 'client' && !canViewCase({ name: req.user?.name || '', role: userRole || '' }, caseItem)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: You do not have access to this case' });
+    }
+
     const recommenders = await prisma.recommender.findMany({
       where: { caseId: caseItem.id }
     });
@@ -934,7 +1004,7 @@ export const updateWorkflowTasks = async (req: AuthenticatedRequest, res: Respon
 
     return res.json({
       success: true,
-      data: formatCaseResponse(updated, user.role, requestBaseUrl(req)),
+      data: formatCaseResponse(updated, user.role, requestBaseUrl(req), user.name),
       workflowTasks: tasksToSave,
       message: 'Workflow tasks updated successfully'
     });

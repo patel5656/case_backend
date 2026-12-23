@@ -73,3 +73,27 @@ export const getDocumentAccess = async (user: SessionUser, c: any): Promise<Docu
     remove: a.admin
   };
 };
+
+/**
+ * All cases the user may see, using the same rules as GET /cases:
+ * admins everything; writers/reviewers their own plus unassigned; clients only their own
+ * (a client login with no Client record sees nothing — never the firm-wide list).
+ */
+export const getVisibleCases = async (user: SessionUser): Promise<any[]> => {
+  const role = (user.role || '').toLowerCase();
+  if (isAdminRole(role)) return prisma.case.findMany();
+  if (role === 'client') {
+    const client = await prisma.client.findUnique({ where: { email: user.email } });
+    if (!client) return [];
+    return prisma.case.findMany({ where: { clientId: client.id } });
+  }
+  if (role === 'writer') {
+    const rows = await prisma.case.findMany({ where: { OR: [{ assignedWriter: user.name }, { assignedWriter: null }, { assignedWriter: '' }] } });
+    return rows.filter((c: any) => namesMatch(c.assignedWriter, user.name) || isUnassigned(c.assignedWriter));
+  }
+  if (role === 'reviewer') {
+    const rows = await prisma.case.findMany({ where: { OR: [{ assignedReviewer: user.name }, { assignedReviewer: null }, { assignedReviewer: '' }] } });
+    return rows.filter((c: any) => namesMatch(c.assignedReviewer, user.name) || isUnassigned(c.assignedReviewer));
+  }
+  return [];
+};

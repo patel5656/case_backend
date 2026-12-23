@@ -1,11 +1,16 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/authMiddleware.js';
 import { prisma } from '../config/db.js';
+import { getVisibleCases } from '../services/accessService.js';
 
 export const getDashboardStats = async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const allCases = await prisma.case.findMany();
-    const allTasks = await prisma.task.findMany();
+    // Statistics are computed only over the cases this user may see (clients: their own case only).
+    const allCases = await getVisibleCases(req.user!);
+    const visibleIds = allCases.map((c: any) => c.id);
+    const allTasks = visibleIds.length
+      ? await prisma.task.findMany({ where: { caseId: { in: visibleIds } } })
+      : [];
 
     const activeCases = allCases.length;
     const inReview = allCases.filter(c => c.currentStage === 4).length;
@@ -43,15 +48,11 @@ export const getDashboardStats = async (req: AuthenticatedRequest, res: Response
 export const getDashboardNotifications = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const role = (req.user?.role || '').toLowerCase();
-    const email = (req.user?.email || '').toLowerCase();
 
+    // Admins see firm-wide activity; everyone else only activity on cases they may access.
     let allowedCaseIds: string[] | null = null;
-    if (role === 'client' && email) {
-      const clientRecord = await prisma.client.findUnique({ where: { email } });
-      const clientCases = clientRecord
-        ? await prisma.case.findMany({ where: { clientId: clientRecord.id }, select: { id: true } })
-        : [];
-      allowedCaseIds = clientCases.map(c => c.id);
+    if (role !== 'admin' && role !== 'superadmin') {
+      allowedCaseIds = (await getVisibleCases(req.user!)).map((c: any) => c.id);
     }
 
     const caseFilter = allowedCaseIds !== null ? { caseId: { in: allowedCaseIds } } : {};

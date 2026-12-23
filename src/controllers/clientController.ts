@@ -3,6 +3,8 @@ import { prisma } from '../config/db.js';
 import { z } from 'zod';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
+import { namesMatch } from '../services/accessService.js';
+import { isAdminRole } from '../config/permissions.js';
 
 const createClientSchema = z.object({
   name: z.string().min(2).max(100),
@@ -32,7 +34,7 @@ const createClientSchema = z.object({
 export const getClients = async (req: Request, res: Response) => {
   const user = (req as any).user;
   const userEmail = user?.email;
-  const userRole = user?.role;
+  const userRole = String(user?.role || '').toLowerCase();
 
   try {
     const clients = await prisma.client.findMany({
@@ -42,20 +44,27 @@ export const getClients = async (req: Request, res: Response) => {
       orderBy: { createdAt: 'desc' }
     });
 
-    // Admins and Superadmins have full visibility of all clients in the directory
-    let filteredClients = clients;
-    if (userRole && userRole !== 'superadmin' && userRole !== 'admin') {
-      filteredClients = clients.filter(client => {
-        const notes = client.notes || '';
-        if (!notes.includes('Created By:')) return true;
-        return notes.includes(`Created By: ${userEmail}`);
-      });
+    // Visibility (client PII: passport, DOB, address, contact details, notes):
+    //  - admin / superadmin: the whole directory
+    //  - writer / reviewer: only clients who have a case ASSIGNED to them (not merely unassigned ones)
+    //  - client: only their own record
+    //  - anyone else: nothing
+    let filteredClients: typeof clients = [];
+    if (isAdminRole(userRole)) {
+      filteredClients = clients;
+    } else if (userRole === 'client') {
+      filteredClients = clients.filter(c => (c.email || '').toLowerCase() === (userEmail || '').toLowerCase());
+    } else if (userRole === 'writer' || userRole === 'reviewer') {
+      filteredClients = clients.filter(c => (c.cases || []).some((k: any) =>
+        namesMatch(userRole === 'writer' ? k.assignedWriter : k.assignedReviewer, user?.name)));
     }
 
     const mappedClients = filteredClients.map(client => {
       const activeCase = client.cases && client.cases.length > 0 ? client.cases[0] : null;
       return {
         ...client,
+        // internal staff notes (client notes and each case's notes column) are never shown to the client
+        ...(userRole === 'client' ? { notes: null, cases: (client.cases || []).map((k: any) => ({ ...k, notes: null })) } : {}),
         clientId: client.id,
         fullName: client.name,
         citationCount: client.citationsCount,
@@ -290,6 +299,7 @@ export const updateClient = async (req: Request, res: Response) => {
 
     const mapped = {
       ...updated,
+      ...(isClientSelf ? { notes: null } : {}),
       clientId: updated.id,
       fullName: updated.name,
       citationCount: updated.citationsCount,

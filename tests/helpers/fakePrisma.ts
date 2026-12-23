@@ -102,9 +102,10 @@ class Model {
 
 export class FakePrisma {
   user = new Model(() => ({ status: 'Active', createdAt: new Date() }));
-  client = new Model(() => ({ status: 'Active' }));
+  client = new Model(() => ({ status: 'Active' }),
+    (rec, include) => ({ ...rec, ...(include.cases ? { cases: this.case.rows.filter(c => c.clientId === rec.id).map(c => ({ ...c })) } : {}) }));
   case: Model = new Model(() => ({ currentStage: 1, notes: null, status: 'Draft', riskLevel: 'medium', lastUpdated: new Date() }),
-    (rec, include) => ({ ...rec, ...(include.documents ? { documents: this.document.rows.filter(d => d.caseId === rec.id).map(d => ({ ...d })) } : {}) }));
+    (rec, include) => ({ ...rec, ...(include.client ? { client: ((): any => { const c = this.client.rows.find(x => x.id === rec.clientId); return c ? { ...c } : null; })() } : {}), ...(include.documents ? { documents: this.document.rows.filter(d => d.caseId === rec.id).map(d => ({ ...d })) } : {}) }));
   task = new Model(() => ({ completed: false, status: 'Pending', description: null, assignedToId: null, priority: 'medium', createdAt: new Date() }));
   review = new Model(() => ({ status: 'Pending', stageId: 4, revision: 1, submittedAt: new Date(), previousReviewId: null, decisionNotes: null, decidedAt: null, reviewerId: null }));
   reviewNote = new Model(() => ({ createdAt: new Date() }));
@@ -116,7 +117,14 @@ export class FakePrisma {
   appointment = new Model(() => ({}));
   template = new Model(() => ({}));
 
-  $transaction = async (fn: (tx: any) => Promise<any>) => fn(this);
+  // Transactions run one at a time: this models the InnoDB row lock the real submit/rename code relies on
+  // (it is NOT a proof of behaviour on a real MariaDB).
+  private txQueue: Promise<any> = Promise.resolve();
+  $transaction = (fn: (tx: any) => Promise<any>) => {
+    const run = this.txQueue.then(() => fn(this));
+    this.txQueue = run.catch(() => undefined);
+    return run;
+  };
 
   reset() {
     for (const v of Object.values(this)) if (v instanceof Model) v.rows = [];
