@@ -7,7 +7,7 @@ const createCaseSchema = z.object({
     assignedWriter: z.string().optional().nullable(),
     assignedReviewer: z.string().optional().nullable(),
     riskLevel: z.enum(['low', 'medium', 'high']).optional().default('medium'),
-    targetFilingDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().default('2026-12-31'),
+    targetFilingDate: z.string().optional().nullable().transform(val => (val && val.trim().length > 0 ? val.trim() : '')),
     uscisServiceCenter: z.enum(['Nebraska (NSC)', 'Texas (TSC)']).optional().default('Nebraska (NSC)'),
     premiumProcessing: z.boolean().optional().default(false),
     title: z.string().min(2).optional(),
@@ -257,7 +257,7 @@ export const createCase = async (req, res) => {
                     assignedWriter: assignedWriter || existingAutoCase.assignedWriter,
                     assignedReviewer: assignedReviewer || existingAutoCase.assignedReviewer,
                     riskLevel: riskLevel || existingAutoCase.riskLevel,
-                    targetFilingDate: targetFilingDate || existingAutoCase.targetFilingDate,
+                    targetFilingDate: targetFilingDate !== undefined ? targetFilingDate : existingAutoCase.targetFilingDate,
                     uscisServiceCenter: uscisServiceCenter || existingAutoCase.uscisServiceCenter,
                     premiumProcessing: premiumProcessing !== undefined ? Boolean(premiumProcessing) : existingAutoCase.premiumProcessing,
                     notes: notes || existingAutoCase.notes
@@ -282,7 +282,7 @@ export const createCase = async (req, res) => {
                 assignedWriter: assignedWriter || null,
                 assignedReviewer: assignedReviewer || null,
                 riskLevel: riskLevel || 'medium',
-                targetFilingDate: targetFilingDate || '2026-12-31',
+                targetFilingDate: targetFilingDate !== undefined ? targetFilingDate : '',
                 uscisServiceCenter: uscisServiceCenter || 'Nebraska (NSC)',
                 premiumProcessing: Boolean(premiumProcessing),
                 currentStage: 1,
@@ -338,6 +338,10 @@ export const updateCase = async (req, res) => {
             updateData.dhanasarProngs = dhanasarProngs;
         if (eb1aCriteria !== undefined)
             updateData.eb1aCriteria = eb1aCriteria;
+        if (req.body.status !== undefined)
+            updateData.status = req.body.status;
+        if (req.body.priority !== undefined)
+            updateData.priority = req.body.priority;
         if (workflowTasks !== undefined && Array.isArray(workflowTasks)) {
             let existingNotesObj = {};
             if (existing.notes) {
@@ -397,11 +401,22 @@ export const updateStage = async (req, res) => {
         if (!existing) {
             return res.status(404).json({ success: false, error: 'Case not found' });
         }
+        const stageNum = Number(newStage);
+        const updateData = {
+            currentStage: stageNum
+        };
+        if (stageNum === 6) {
+            updateData.status = 'Completed';
+        }
+        else if (stageNum === 7) {
+            updateData.status = 'Delivered';
+        }
+        else if (stageNum < 6 && (existing.status === 'Completed' || existing.status === 'Delivered')) {
+            updateData.status = 'In Progress';
+        }
         const updatedCase = await prisma.case.update({
             where: { id: existing.id },
-            data: {
-                currentStage: newStage
-            },
+            data: updateData,
             include: {
                 client: true,
                 documents: true,

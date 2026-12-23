@@ -36,7 +36,28 @@ export async function seed(force = false) {
                 password: hashedPassword
             }
         });
-        // Ensure system settings exist if missing
+        // Ensure 7 Google Workspace Business Starter accounts (Point 6 in Requirements)
+        const babelStaff = [
+            { name: 'Admin Babel', email: 'admin@babelglobal.com', role: 'admin' },
+            { name: 'Jimoh KK', email: 'jimoh.kk@babelglobal.com', role: 'reviewer' },
+            { name: 'Jimoh DR', email: 'jimoh.dr@babelglobal.com', role: 'reviewer' },
+            { name: 'Jimoh Braimoh', email: 'jimoh.braimoh@babelglobal.com', role: 'writer' },
+            { name: 'Jimoh Bh', email: 'jimoh.bh@babelglobal.com', role: 'writer' },
+            { name: 'Jimoh Pk', email: 'jimoh.pk@babelglobal.com', role: 'writer' },
+            { name: 'Jimoh PS', email: 'jimoh.ps@babelglobal.com', role: 'writer' },
+        ];
+        for (const staff of babelStaff) {
+            await prisma.user.upsert({
+                where: { email: staff.email },
+                update: { name: staff.name, role: staff.role },
+                create: {
+                    name: staff.name,
+                    email: staff.email,
+                    role: staff.role,
+                    password: hashedPassword
+                }
+            });
+        }
         const existingSettings = await prisma.systemSetting.findFirst();
         if (!existingSettings) {
             await prisma.systemSetting.create({
@@ -50,6 +71,37 @@ export async function seed(force = false) {
                     emailRequests: true,
                     appointmentReminders: true,
                     quietHours: true
+                }
+            });
+        }
+        // Ensure default client test@gmail.com exists for both local and live environments
+        let defaultClient = await prisma.client.findUnique({ where: { email: 'test@gmail.com' } });
+        if (!defaultClient) {
+            defaultClient = await prisma.client.create({
+                data: {
+                    name: 'testing',
+                    email: 'test@gmail.com',
+                    phone: '+1 (555) 012-3456',
+                    countryOfBirth: 'India',
+                    currentField: 'EB-2 NIW Research',
+                    highestDegree: 'Ph.D.',
+                    university: 'Not Specified',
+                    citationsCount: 0,
+                    publicationsCount: 0,
+                    patentsCount: 0,
+                    status: 'Active',
+                    clientCategory: 'EB-2 NIW'
+                }
+            });
+        }
+        const defaultClientUser = await prisma.user.findUnique({ where: { email: 'test@gmail.com' } });
+        if (!defaultClientUser) {
+            await prisma.user.create({
+                data: {
+                    name: defaultClient.name || 'testing',
+                    email: 'test@gmail.com',
+                    role: 'client',
+                    password: hashedPassword
                 }
             });
         }

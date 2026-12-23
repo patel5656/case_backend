@@ -13,8 +13,8 @@ router.get('/', roleMiddleware(['superadmin', 'admin', 'writer', 'reviewer', 'cl
 // Super Admin & Admin can create clients
 router.post('/', roleMiddleware(['superadmin', 'admin']), createClient);
 
-// Super Admin & Admin can edit client profile details
-router.put('/:id', roleMiddleware(['superadmin', 'admin']), updateClient);
+// Super Admin, Admin, and Client (own profile enforced in controller) can edit client profile details
+router.put('/:id', roleMiddleware(['superadmin', 'admin', 'client']), updateClient);
 
 // Super Admin & Admin can clear/delete client profiles
 router.delete('/:id', roleMiddleware(['superadmin', 'admin']), deleteClient);

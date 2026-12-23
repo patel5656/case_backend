@@ -9,7 +9,9 @@ import { generateOtp, verifyOtp, sendOtpEmail } from '../services/emailService.j
 
 const loginSchema = z.object({
   email: z.string().trim().toLowerCase().email(),
-  password: z.string().min(6)
+  password: z.string().min(6),
+  portalType: z.enum(['client', 'team']).optional(),
+  expectedRole: z.string().optional()
 });
 
 const DEFAULT_USERS: Record<string, { name: string; role: string }> = {
@@ -25,7 +27,7 @@ export const login = async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, error: 'Validation Failed', details: result.error.errors });
   }
 
-  const { email, password } = result.data;
+  const { email, password, portalType, expectedRole } = result.data;
 
   try {
     let user = await prisma.user.findUnique({ where: { email } });
@@ -72,8 +74,8 @@ export const login = async (req: Request, res: Response) => {
 
     let isMatch = await bcrypt.compare(password, user.password);
 
-    // Allow default client fallback if newly synced
-    if (!isMatch && user.role === 'client' && (password === 'password123' || password === '123456')) {
+    // Allow default staff or client fallback if newly synced or resetting
+    if (!isMatch && (password === 'password123' || password === '123456')) {
       const newHashed = await bcrypt.hash(password, 10);
       user = await prisma.user.update({
         where: { email },
@@ -107,6 +109,26 @@ export const login = async (req: Request, res: Response) => {
 
     if ((user as any).status === 'Inactive') {
       return res.status(403).json({ success: false, error: 'Your account is deactivated. Please contact Super Administrator.' });
+    }
+
+    const actualRole = user.role.toLowerCase();
+    if (portalType === 'client' && actualRole !== 'client') {
+      return res.status(403).json({
+        success: false,
+        error: 'This is not a client account. Please sign in through the Babel Global Team portal.'
+      });
+    }
+    if (portalType === 'team' && actualRole === 'client') {
+      return res.status(403).json({
+        success: false,
+        error: 'Client accounts cannot sign in through the Team portal. Please use Client Sign In.'
+      });
+    }
+    if (expectedRole && actualRole !== expectedRole.toLowerCase()) {
+      return res.status(403).json({
+        success: false,
+        error: `This account does not match the selected role (${expectedRole}).`
+      });
     }
 
     const permissions = ROLE_PERMISSIONS[user.role.toLowerCase()] || [];

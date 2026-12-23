@@ -22,6 +22,16 @@ const updateAdminSchema = z.object({
 // In-memory status store for user account activation state if column is omitted from DB schema
 export const userStatusStore: Record<string, 'Active' | 'Inactive'> = {};
 
+const BABEL_WORKSPACE_STAFF = [
+  { name: 'Admin Babel', email: 'admin@babelglobal.com', role: 'admin' },
+  { name: 'Jimoh KK', email: 'jimoh.kk@babelglobal.com', role: 'reviewer' },
+  { name: 'Jimoh DR', email: 'jimoh.dr@babelglobal.com', role: 'reviewer' },
+  { name: 'Jimoh Braimoh', email: 'jimoh.braimoh@babelglobal.com', role: 'writer' },
+  { name: 'Jimoh Bh', email: 'jimoh.bh@babelglobal.com', role: 'writer' },
+  { name: 'Jimoh Pk', email: 'jimoh.pk@babelglobal.com', role: 'writer' },
+  { name: 'Jimoh PS', email: 'jimoh.ps@babelglobal.com', role: 'writer' },
+];
+
 export const getAdmins = async (req: Request, res: Response) => {
   try {
     const admins = await prisma.user.findMany({
@@ -36,10 +46,23 @@ export const getAdmins = async (req: Request, res: Response) => {
       orderBy: { createdAt: 'desc' }
     });
 
-    const formattedAdmins = admins.map(admin => ({
-      ...admin,
-      status: userStatusStore[admin.id] || (admin as any).status || 'Active'
+    const existingEmails = new Set(admins.map(a => a.email.toLowerCase()));
+    const fallbackStaff = BABEL_WORKSPACE_STAFF.filter(s => !existingEmails.has(s.email.toLowerCase())).map((s, idx) => ({
+      id: `babel-staff-${idx + 1}`,
+      name: s.name,
+      email: s.email,
+      role: s.role,
+      createdAt: new Date().toISOString(),
+      status: 'Active' as const
     }));
+
+    const formattedAdmins = [
+      ...admins.map(admin => ({
+        ...admin,
+        status: userStatusStore[admin.id] || (admin as any).status || 'Active'
+      })),
+      ...fallbackStaff
+    ];
 
     return res.json({ success: true, data: formattedAdmins });
   } catch (error: any) {

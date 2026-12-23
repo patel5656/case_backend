@@ -199,6 +199,11 @@ export const updateClient = async (req, res) => {
         if (!existing) {
             return res.status(404).json({ success: false, error: 'Client not found' });
         }
+        const reqUser = req.user;
+        const isClientSelf = reqUser?.role?.toLowerCase() === 'client';
+        if (isClientSelf && existing.email.toLowerCase() !== (reqUser?.email || '').toLowerCase()) {
+            return res.status(403).json({ success: false, error: 'Forbidden: You can only update your own profile' });
+        }
         if (result.data.email && result.data.email !== existing.email) {
             const emailConflict = await prisma.client.findUnique({ where: { email: result.data.email } });
             if (emailConflict) {
@@ -237,8 +242,8 @@ export const updateClient = async (req, res) => {
                     }
                 });
             }
-            // Update team assignment across client's cases if provided
-            if (result.data.assignedWriter || result.data.assignedReviewer) {
+            // Update team assignment across client's cases if provided (admins only)
+            if (!isClientSelf && (result.data.assignedWriter || result.data.assignedReviewer)) {
                 const caseUpdates = {};
                 if (result.data.assignedWriter !== undefined)
                     caseUpdates.assignedWriter = result.data.assignedWriter;
@@ -250,7 +255,8 @@ export const updateClient = async (req, res) => {
                 });
             }
             // Filter out fields before updating client table
-            const { password, assignedWriter, assignedReviewer, ...clientUpdateData } = result.data;
+            const { password, assignedWriter, assignedReviewer, status, ...safeFields } = result.data;
+            const clientUpdateData = isClientSelf ? safeFields : { ...safeFields, ...(status !== undefined ? { status } : {}) };
             return tx.client.update({
                 where: { id },
                 data: clientUpdateData
