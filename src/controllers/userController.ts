@@ -19,9 +19,6 @@ const updateAdminSchema = z.object({
   status: z.enum(['Active', 'Inactive']).optional()
 });
 
-// In-memory status store for user account activation state if column is omitted from DB schema
-export const userStatusStore: Record<string, 'Active' | 'Inactive'> = {};
-
 const BABEL_WORKSPACE_STAFF = [
   { name: 'Admin Babel', email: 'admin@babelglobal.com', role: 'admin' },
   { name: 'Jimoh KK', email: 'jimoh.kk@babelglobal.com', role: 'reviewer' },
@@ -41,6 +38,7 @@ export const getAdmins = async (req: Request, res: Response) => {
         name: true,
         email: true,
         role: true,
+        status: true,
         createdAt: true
       },
       orderBy: { createdAt: 'desc' }
@@ -59,7 +57,7 @@ export const getAdmins = async (req: Request, res: Response) => {
     const formattedAdmins = [
       ...admins.map(admin => ({
         ...admin,
-        status: userStatusStore[admin.id] || (admin as any).status || 'Active'
+        status: (admin as any).status || 'Active'
       })),
       ...fallbackStaff
     ];
@@ -78,6 +76,10 @@ export const createAdmin = async (req: Request, res: Response) => {
 
   const { name, email, password, role, status } = result.data;
 
+  if (role === 'superadmin' && (req as any).user?.role !== 'superadmin') {
+    return res.status(403).json({ success: false, error: 'Only a super administrator can create a super administrator account' });
+  }
+
   try {
     const existingUser = await prisma.user.findUnique({ where: { email } });
     if (existingUser) {
@@ -91,24 +93,24 @@ export const createAdmin = async (req: Request, res: Response) => {
         name,
         email,
         password: hashedPassword,
-        role: role || 'admin'
+        role: role || 'admin',
+        status: status || 'Active'
       },
       select: {
         id: true,
         name: true,
         email: true,
         role: true,
+        status: true,
         createdAt: true
       }
     });
-
-    userStatusStore[newAdmin.id] = status || 'Active';
 
     return res.status(201).json({
       success: true,
       data: {
         ...newAdmin,
-        status: userStatusStore[newAdmin.id]
+        status: newAdmin.status
       }
     });
   } catch (error: any) {
@@ -131,6 +133,14 @@ export const updateAdmin = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Admin account not found' });
     }
 
+    const actor = (req as any).user;
+    if (actor?.role !== 'superadmin' && (user.role === 'superadmin' || role === 'superadmin')) {
+      return res.status(403).json({ success: false, error: 'Only a super administrator can modify super administrator accounts' });
+    }
+    if (actor?.id === id && ((status && status === 'Inactive') || (role && role !== user.role))) {
+      return res.status(400).json({ success: false, error: 'You cannot deactivate or change the role of your own account' });
+    }
+
     if (email && email !== user.email) {
       const emailCheck = await prisma.user.findUnique({ where: { email } });
       if (emailCheck) {
@@ -142,8 +152,10 @@ export const updateAdmin = async (req: Request, res: Response) => {
     if (name) updateData.name = name;
     if (email) updateData.email = email;
     if (role) updateData.role = role;
+    if (status) updateData.status = status;
     if (password && password.trim().length >= 6) {
       updateData.password = await bcrypt.hash(password, 10);
+      updateData.passwordChangedAt = new Date(); // invalidates the user's existing sessions
     }
 
     const updatedUser = await prisma.user.update({
@@ -154,19 +166,16 @@ export const updateAdmin = async (req: Request, res: Response) => {
         name: true,
         email: true,
         role: true,
+        status: true,
         createdAt: true
       }
     });
-
-    if (status) {
-      userStatusStore[id] = status;
-    }
 
     return res.json({
       success: true,
       data: {
         ...updatedUser,
-        status: userStatusStore[id] || 'Active'
+        status: updatedUser.status
       }
     });
   } catch (error: any) {
@@ -182,9 +191,16 @@ export const toggleAdminStatus = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Admin account not found' });
     }
 
-    const currentStatus = userStatusStore[id] || (user as any).status || 'Active';
+    const actor = (req as any).user;
+    if (actor?.id === id) {
+      return res.status(400).json({ success: false, error: 'You cannot deactivate your own account' });
+    }
+    if (actor?.role !== 'superadmin' && user.role === 'superadmin') {
+      return res.status(403).json({ success: false, error: 'Only a super administrator can modify super administrator accounts' });
+    }
+    const currentStatus = (user as any).status || 'Active';
     const newStatus = currentStatus === 'Active' ? 'Inactive' : 'Active';
-    userStatusStore[id] = newStatus;
+    await prisma.user.update({ where: { id }, data: { status: newStatus } });
 
     return res.json({
       success: true,

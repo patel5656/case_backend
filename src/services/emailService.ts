@@ -1,46 +1,65 @@
 import nodemailer from 'nodemailer';
+import crypto from 'crypto';
+import { isProduction } from '../config/env.js';
+
+// ---- OTP store -------------------------------------------------------------------
+// In-memory (per process). Codes are stored as salted hashes, are single use, expire in
+// 10 minutes, lock after MAX_ATTEMPTS wrong guesses, and re-issuing is throttled.
+// There is no fixed/test code: the old '123456' bypass has been removed.
 
 interface OtpEntry {
-  code: string;
+  hash: string;
+  salt: string;
   expiresAt: number;
+  attempts: number;
+  issuedAt: number;
 }
 
-// In-memory OTP store (expires in 10 minutes)
-const otpStore: Record<string, OtpEntry> = {};
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const MAX_ATTEMPTS = 5;
 
-export const generateOtp = (email: string): string => {
-  const cleanEmail = email.trim().toLowerCase();
-  // Generate random 6-digit OTP
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes validity
-  otpStore[cleanEmail] = { code, expiresAt };
+const otpStore = new Map<string, OtpEntry>();
+
+const hashCode = (code: string, salt: string) =>
+  crypto.createHash('sha256').update(`${salt}:${code}`).digest('hex');
+
+const normalizeEmail = (email: string) => email.trim().toLowerCase();
+
+/** Returns the plain code (to be emailed), or null if a code was issued too recently. */
+export const generateOtp = (email: string): string | null => {
+  const key = normalizeEmail(email);
+  const existing = otpStore.get(key);
+  const now = Date.now();
+  if (existing && now - existing.issuedAt < OTP_RESEND_COOLDOWN_MS && existing.expiresAt > now) {
+    return null;
+  }
+  const code = crypto.randomInt(100000, 1000000).toString();
+  const salt = crypto.randomBytes(16).toString('hex');
+  otpStore.set(key, { hash: hashCode(code, salt), salt, expiresAt: now + OTP_TTL_MS, attempts: 0, issuedAt: now });
   return code;
 };
 
 export const verifyOtp = (email: string, inputOtp: string): boolean => {
-  const cleanEmail = email.trim().toLowerCase();
-  // Always accept default test code '123456' for easy developer testing
-  if (inputOtp === '123456') {
-    return true;
-  }
+  const key = normalizeEmail(email);
+  const entry = otpStore.get(key);
+  if (!entry) return false;
 
-  const entry = otpStore[cleanEmail];
-  if (!entry) {
+  if (Date.now() > entry.expiresAt || entry.attempts >= MAX_ATTEMPTS) {
+    otpStore.delete(key);
     return false;
   }
 
-  if (Date.now() > entry.expiresAt) {
-    delete otpStore[cleanEmail];
-    return false;
-  }
-
-  if (entry.code === inputOtp.trim()) {
-    delete otpStore[cleanEmail]; // One-time use
-    return true;
-  }
-
-  return false;
+  entry.attempts += 1;
+  const candidate = Buffer.from(hashCode(String(inputOtp ?? '').trim(), entry.salt));
+  const expected = Buffer.from(entry.hash);
+  const ok = candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
+  if (ok) otpStore.delete(key); // single use
+  return ok;
 };
+
+export const clearOtpStore = () => otpStore.clear();
+
 
 const getTransporter = () => {
   const host = process.env.SMTP_HOST || process.env.EMAIL_HOST;
@@ -72,10 +91,14 @@ export const sendOtpEmail = async (email: string, otpCode: string): Promise<bool
   const cleanEmail = email.trim().toLowerCase();
   const transporter = getTransporter();
 
-  console.log(`[EMAIL SERVICE] OTP generated for ${cleanEmail}: ${otpCode}`);
-
   if (!transporter) {
-    console.warn(`[EMAIL SERVICE] SMTP / Email credentials not configured in environment. OTP logged to console: ${otpCode}`);
+    // OTPs are never logged by default. For local development without SMTP only, set
+    // DEV_LOG_OTP=true to print codes to the server console (never honoured in production).
+    if (process.env.DEV_LOG_OTP === 'true' && !isProduction()) {
+      console.warn(`[EMAIL SERVICE] DEV_LOG_OTP: code for ${cleanEmail}: ${otpCode}`);
+    } else {
+      console.warn(`[EMAIL SERVICE] SMTP is not configured; password reset email to ${cleanEmail} could not be sent.`);
+    }
     return false;
   }
 

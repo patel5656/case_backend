@@ -13,6 +13,10 @@ model User {
   email     String   @unique
   password  String   @map("password_hash")
   role      String   @default("client") // superadmin, admin, writer, reviewer, client
+  status    String   @default("Active") // Active | Inactive (additive; replaces in-memory userStatusStore)
+  // Set whenever the password changes. Tokens carry the value they were issued under, so every
+  // token issued before a password change/reset stops working.
+  passwordChangedAt DateTime? @map("password_changed_at")
   createdAt DateTime @default(now()) @map("created_at")
 
   @@map("users")
@@ -73,6 +77,7 @@ model Case {
   recommenders       Recommender[]
   payments           Payment[]
   messages           Message[]
+  reviews            Review[]
 
   @@map("cases")
 }
@@ -123,6 +128,16 @@ model Task {
   priority       String   @default("medium") // low, medium, high, urgent
   completed      Boolean  @default(false)
 
+  // Additive columns (nullable or defaulted so existing rows stay valid)
+  description    String?  @db.Text
+  status         String   @default("Pending") // Pending | In Progress | Completed ("completed" stays in sync)
+  assignedToId   String?  @map("assigned_to_id")
+  createdById    String?  @map("created_by_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  // No FK to Case on purpose: existing rows may reference missing cases, and adding an FK
+  // could fail on a non-empty table. caseId is validated in the API instead.
+  @@index([caseId])
   @@map("tasks")
 }
 
@@ -209,4 +224,45 @@ model SystemSetting {
   practiceAreas        Json?   @map("practice_areas")
 
   @@map("system_settings")
+}
+
+// Stage 4 (Drafting & Review) review records. One row per submitted draft revision.
+model Review {
+  id               String    @id @default(uuid())
+  caseId           String    @map("case_id")
+  stageId          Int       @default(4) @map("stage_id")
+  revision         Int       @default(1)
+  previousReviewId String?   @map("previous_review_id")
+  title            String
+  draftText        String    @db.LongText @map("draft_text")
+  documentId       String?   @map("document_id")
+  status           String    @default("Pending") // Pending | Approved | Changes Requested | Rejected
+  submittedById    String    @map("submitted_by_id")
+  submittedByName  String    @map("submitted_by_name")
+  submittedAt      DateTime  @default(now()) @map("submitted_at")
+  reviewerId       String?   @map("reviewer_id")
+  reviewerName     String?   @map("reviewer_name")
+  decisionNotes    String?   @db.Text @map("decision_notes")
+  decidedAt        DateTime? @map("decided_at")
+
+  case             Case         @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  notes            ReviewNote[]
+
+  @@index([caseId, stageId])
+  @@map("reviews")
+}
+
+model ReviewNote {
+  id         String   @id @default(uuid())
+  reviewId   String   @map("review_id")
+  authorId   String   @map("author_id")
+  authorName String   @map("author_name")
+  authorRole String   @map("author_role")
+  content    String   @db.Text
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  review     Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@index([reviewId])
+  @@map("review_notes")
 }
