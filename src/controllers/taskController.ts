@@ -81,6 +81,16 @@ const resolveAssignee = async (assignedToId: string) => {
   return { assignedToId: u.id as string, assignedToName: u.name as string, assignedRole: String(u.role).toLowerCase() };
 };
 
+/**
+ * Finds the one active user matching a (name, role). Returns null when there is no match or the
+ * name is ambiguous, so a task is never silently bound to the wrong person.
+ */
+const resolveByNameAndRole = async (name: string, role: string) => {
+  const rows: any[] = await prisma.user.findMany({ where: { name } });
+  const hits = rows.filter(u => namesMatch(u.name, name) && String(u.role).toLowerCase() === String(role).toLowerCase() && (u.status || 'Active') !== 'Inactive');
+  return hits.length === 1 ? hits[0] : null;
+};
+
 // ---------------------------------------------------------------------------------
 
 export const getTasks = async (req: AuthenticatedRequest, res: Response) => {
@@ -212,6 +222,15 @@ export const updateTask = async (req: AuthenticatedRequest, res: Response) => {
       const resolved = await resolveAssignee(input.assignedToId);
       if (!resolved) return validationError(res, [{ field: 'assignedToId', message: 'Assignee not found or inactive' }]);
       Object.assign(data, resolved);
+    } else {
+      // Reassigning by name/role must never leave the previous assignee's id on the task.
+      const nameChanging = input.assignedToName !== undefined && !namesMatch(input.assignedToName, existing.assignedToName);
+      const roleChanging = input.assignedRole !== undefined && String(input.assignedRole) !== String(existing.assignedRole);
+      if (nameChanging || roleChanging) {
+        const match = await resolveByNameAndRole(data.assignedToName ?? existing.assignedToName, data.assignedRole ?? existing.assignedRole);
+        data.assignedToId = match ? match.id : null;
+        if (match) data.assignedToName = match.name;
+      }
     }
     Object.assign(data, resolveCompletion(input, existing));
 

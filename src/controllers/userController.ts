@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { prisma } from '../config/db.js';
 import { z } from 'zod';
+import { namesMatch } from '../services/accessService.js';
+import { writeAudit } from '../services/auditService.js';
 
 const createAdminSchema = z.object({
   name: z.string().min(2).max(100),
@@ -19,15 +21,6 @@ const updateAdminSchema = z.object({
   status: z.enum(['Active', 'Inactive']).optional()
 });
 
-const BABEL_WORKSPACE_STAFF = [
-  { name: 'Admin Babel', email: 'admin@babelglobal.com', role: 'admin' },
-  { name: 'Jimoh KK', email: 'jimoh.kk@babelglobal.com', role: 'reviewer' },
-  { name: 'Jimoh DR', email: 'jimoh.dr@babelglobal.com', role: 'reviewer' },
-  { name: 'Jimoh Braimoh', email: 'jimoh.braimoh@babelglobal.com', role: 'writer' },
-  { name: 'Jimoh Bh', email: 'jimoh.bh@babelglobal.com', role: 'writer' },
-  { name: 'Jimoh Pk', email: 'jimoh.pk@babelglobal.com', role: 'writer' },
-  { name: 'Jimoh PS', email: 'jimoh.ps@babelglobal.com', role: 'writer' },
-];
 
 export const getAdmins = async (req: Request, res: Response) => {
   try {
@@ -44,23 +37,11 @@ export const getAdmins = async (req: Request, res: Response) => {
       orderBy: { createdAt: 'desc' }
     });
 
-    const existingEmails = new Set(admins.map(a => a.email.toLowerCase()));
-    const fallbackStaff = BABEL_WORKSPACE_STAFF.filter(s => !existingEmails.has(s.email.toLowerCase())).map((s, idx) => ({
-      id: `babel-staff-${idx + 1}`,
-      name: s.name,
-      email: s.email,
-      role: s.role,
-      createdAt: new Date().toISOString(),
-      status: 'Active' as const
+    // Real database users only (no synthetic placeholder staff).
+    const formattedAdmins = admins.map(admin => ({
+      ...admin,
+      status: (admin as any).status || 'Active'
     }));
-
-    const formattedAdmins = [
-      ...admins.map(admin => ({
-        ...admin,
-        status: (admin as any).status || 'Active'
-      })),
-      ...fallbackStaff
-    ];
 
     return res.json({ success: true, data: formattedAdmins });
   } catch (error: any) {
@@ -106,6 +87,7 @@ export const createAdmin = async (req: Request, res: Response) => {
       }
     });
 
+    void writeAudit('USER_CREATED', (req as any).user?.email || 'unknown', 'Created ' + newAdmin.role + ' account ' + newAdmin.email + ' (status ' + newAdmin.status + ')');
     return res.status(201).json({
       success: true,
       data: {
@@ -133,6 +115,10 @@ export const updateAdmin = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: 'Admin account not found' });
     }
 
+    if (String(user.role).toLowerCase() === 'client') {
+      return res.status(400).json({ success: false, error: 'Client accounts are managed through the Clients module, not Team Management' });
+    }
+
     const actor = (req as any).user;
     if (actor?.role !== 'superadmin' && (user.role === 'superadmin' || role === 'superadmin')) {
       return res.status(403).json({ success: false, error: 'Only a super administrator can modify super administrator accounts' });
@@ -158,18 +144,49 @@ export const updateAdmin = async (req: Request, res: Response) => {
       updateData.passwordChangedAt = new Date(); // invalidates the user's existing sessions
     }
 
-    const updatedUser = await prisma.user.update({
-      where: { id },
-      data: updateData,
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        status: true,
-        createdAt: true
+    // The user row and every record that references the person by name are updated together,
+    // so a rename never strands case assignments or tasks.
+    const renamed = !!name && name !== user.name;
+    const updatedUser = await prisma.$transaction(async (tx) => {
+      const u = await tx.user.update({
+        where: { id },
+        data: updateData,
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          status: true,
+          createdAt: true
+        }
+      });
+      if (renamed) {
+        const oldRole = String(user.role).toLowerCase();
+        if (oldRole === 'writer' || oldRole === 'reviewer') {
+          const field = oldRole === 'writer' ? 'assignedWriter' : 'assignedReviewer';
+          const candidates = await tx.case.findMany({ where: { [field]: user.name } });
+          for (const c of candidates as any[]) {
+            if (namesMatch(c[field], user.name)) {
+              await tx.case.update({ where: { id: c.id }, data: { [field]: name } });
+            }
+          }
+        }
+        await tx.task.updateMany({ where: { assignedToId: id }, data: { assignedToName: name } });
+        const legacy = await tx.task.findMany({ where: { assignedToId: null, assignedToName: user.name } });
+        for (const t of legacy as any[]) {
+          if (namesMatch(t.assignedToName, user.name)) {
+            await tx.task.update({ where: { id: t.id }, data: { assignedToName: name, assignedToId: id } });
+          }
+        }
       }
+      return u;
     });
+
+    const actorEmail = actor?.email || 'unknown';
+    if (role && role !== user.role) void writeAudit('USER_ROLE_CHANGED', actorEmail, user.email + ': ' + user.role + ' -> ' + role);
+    if (status && status !== ((user as any).status || 'Active')) void writeAudit('USER_STATUS_CHANGED', actorEmail, user.email + ': ' + ((user as any).status || 'Active') + ' -> ' + status);
+    if (renamed) void writeAudit('USER_RENAMED', actorEmail, user.email + ': "' + user.name + '" -> "' + name + '" (case and task assignments updated)');
+    if (updateData.password) void writeAudit('USER_PASSWORD_CHANGED', actorEmail, 'Password changed for ' + user.email);
 
     return res.json({
       success: true,
@@ -186,9 +203,16 @@ export const updateAdmin = async (req: Request, res: Response) => {
 export const toggleAdminStatus = async (req: Request, res: Response) => {
   const { id } = req.params;
   try {
+    const desired = (req.body && typeof req.body === 'object') ? (req.body as any).status : undefined;
+    if (desired !== undefined && desired !== 'Active' && desired !== 'Inactive') {
+      return res.status(400).json({ success: false, error: "status must be 'Active' or 'Inactive'" });
+    }
     const user = await prisma.user.findUnique({ where: { id } });
     if (!user) {
       return res.status(404).json({ success: false, error: 'Admin account not found' });
+    }
+    if (String(user.role).toLowerCase() === 'client') {
+      return res.status(400).json({ success: false, error: 'Client accounts are managed through the Clients module, not Team Management' });
     }
 
     const actor = (req as any).user;
@@ -199,8 +223,12 @@ export const toggleAdminStatus = async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, error: 'Only a super administrator can modify super administrator accounts' });
     }
     const currentStatus = (user as any).status || 'Active';
-    const newStatus = currentStatus === 'Active' ? 'Inactive' : 'Active';
-    await prisma.user.update({ where: { id }, data: { status: newStatus } });
+    // Explicit target status when supplied (idempotent); otherwise legacy toggle for older clients.
+    const newStatus = desired ?? (currentStatus === 'Active' ? 'Inactive' : 'Active');
+    if (newStatus !== currentStatus) {
+      await prisma.user.update({ where: { id }, data: { status: newStatus } });
+      void writeAudit('USER_STATUS_CHANGED', actor?.email || 'unknown', user.email + ': ' + currentStatus + ' -> ' + newStatus);
+    }
 
     return res.json({
       success: true,

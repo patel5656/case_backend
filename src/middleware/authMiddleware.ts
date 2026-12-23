@@ -72,7 +72,11 @@ export const authMiddleware = async (req: AuthenticatedRequest, res: Response, n
     const role = String(dbUser.role || '').toLowerCase();
     if (role === 'client') {
       const clientRecord = await prisma.client.findUnique({ where: { email: dbUser.email } });
-      if (clientRecord && clientRecord.status !== 'Active') {
+      if (!clientRecord) {
+        // A client login with no Client profile has no data it may see; fail closed.
+        return res.status(403).json({ success: false, error: 'No client profile is linked to this account. Please contact the administrator.' });
+      }
+      if (clientRecord.status !== 'Active') {
         return res.status(403).json({ success: false, error: `Your client account status is '${clientRecord.status}'. Please contact the administrator.` });
       }
     }

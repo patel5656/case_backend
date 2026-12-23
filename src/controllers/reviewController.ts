@@ -126,28 +126,54 @@ export const submitReview = async (req: AuthenticatedRequest, res: Response) => 
       return res.status(409).json({ success: false, error: `Case must be in stage ${REVIEW_STAGE} (Drafting & Review) to submit a draft for review` });
     }
 
-    const pending = await prisma.review.findFirst({ where: { caseId: caseRow.id, stageId: REVIEW_STAGE, status: 'Pending' } });
-    if (pending) {
-      return res.status(409).json({ success: false, error: 'A review is already pending for this case', data: { reviewId: pending.id } });
+    // A linked document must belong to this very case (no cross-case document references).
+    if (data.documentId) {
+      const doc: any = await prisma.document.findUnique({ where: { id: data.documentId } });
+      if (!doc || doc.caseId !== caseRow.id) {
+        return validationError(res, [{ field: 'documentId', message: 'Document does not belong to this case' }]);
+      }
     }
 
-    const previous: any = await prisma.review.findFirst({ where: { caseId: caseRow.id, stageId: REVIEW_STAGE }, orderBy: { revision: 'desc' } });
+    // The check-then-insert runs in one transaction that first takes a row lock on the case
+    // (a guarded UPDATE), so two simultaneous submits for the same case are serialized:
+    // the second one sees the first one's Pending review and is rejected instead of creating a
+    // duplicate pending review or a duplicate revision number.
+    const outcome = await prisma.$transaction(async (tx: any) => {
+      const locked = await tx.case.updateMany({
+        where: { id: caseRow.id, currentStage: REVIEW_STAGE },
+        data: { lastUpdated: new Date() }
+      });
+      if (locked.count === 0) return { kind: 'stage' as const };
 
-    const created = await prisma.review.create({
-      data: {
-        caseId: caseRow.id,
-        stageId: REVIEW_STAGE,
-        revision: previous ? previous.revision + 1 : 1,
-        previousReviewId: previous ? previous.id : null,
-        title: data.title,
-        draftText: data.draftText,
-        documentId: data.documentId ?? null,
-        status: 'Pending',
-        submittedById: user.id,
-        submittedByName: user.name,
-        reviewerName: caseRow.assignedReviewer ?? null
-      }
+      const pending = await tx.review.findFirst({ where: { caseId: caseRow.id, stageId: REVIEW_STAGE, status: 'Pending' } });
+      if (pending) return { kind: 'pending' as const, id: pending.id as string };
+
+      const previous: any = await tx.review.findFirst({ where: { caseId: caseRow.id, stageId: REVIEW_STAGE }, orderBy: { revision: 'desc' } });
+      const row = await tx.review.create({
+        data: {
+          caseId: caseRow.id,
+          stageId: REVIEW_STAGE,
+          revision: previous ? previous.revision + 1 : 1,
+          previousReviewId: previous ? previous.id : null,
+          title: data.title,
+          draftText: data.draftText,
+          documentId: data.documentId ?? null,
+          status: 'Pending',
+          submittedById: user.id,
+          submittedByName: user.name,
+          reviewerName: caseRow.assignedReviewer ?? null
+        }
+      });
+      return { kind: 'created' as const, row };
     });
+
+    if (outcome.kind === 'stage') {
+      return res.status(409).json({ success: false, error: `Case must be in stage ${REVIEW_STAGE} (Drafting & Review) to submit a draft for review` });
+    }
+    if (outcome.kind === 'pending') {
+      return res.status(409).json({ success: false, error: 'A review is already pending for this case', data: { reviewId: outcome.id } });
+    }
+    const created: any = outcome.row;
 
     void writeAudit('REVIEW_SUBMITTED', user.email, `Case ${caseRow.caseNumber}: draft revision ${created.revision} submitted for review`);
     return res.status(201).json({ success: true, data: summarize(created) });

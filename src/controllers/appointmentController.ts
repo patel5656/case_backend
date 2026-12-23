@@ -88,6 +88,9 @@ export const updateAppointment = async (req: AuthenticatedRequest, res: Response
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Appointment not found' });
     }
+    if (req.user?.role === 'client' && (existing.clientEmail || '').toLowerCase() !== (req.user.email || '').toLowerCase()) {
+      return res.status(403).json({ success: false, error: 'Forbidden: this is not your appointment' });
+    }
 
     const updated = await prisma.appointment.update({
       where: { id },
@@ -106,6 +109,9 @@ export const deleteAppointment = async (req: AuthenticatedRequest, res: Response
     const existing = await prisma.appointment.findUnique({ where: { id } });
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Appointment not found' });
+    }
+    if (req.user?.role === 'client' && (existing.clientEmail || '').toLowerCase() !== (req.user.email || '').toLowerCase()) {
+      return res.status(403).json({ success: false, error: 'Forbidden: this is not your appointment' });
     }
 
     await prisma.appointment.delete({ where: { id } });

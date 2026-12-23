@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/authMiddleware.js';
 import { prisma } from '../config/db.js';
 import { z } from 'zod';
+import { getVisibleCases } from '../services/accessService.js';
 
 const createMessageSchema = z.object({
   caseId: z.string(),
@@ -14,7 +15,9 @@ const createMessageSchema = z.object({
 export const getMessages = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { caseId } = req.query;
-    const whereClause = caseId ? { caseId: String(caseId) } : {};
+    const visibleIds = (await getVisibleCases(req.user!)).map((c: any) => c.id);
+    if (caseId && !visibleIds.includes(String(caseId))) return res.json({ success: true, data: [] });
+    const whereClause = { caseId: { in: caseId ? [String(caseId)] : visibleIds } };
 
     const messages = await prisma.message.findMany({
       where: whereClause,
@@ -42,13 +45,18 @@ export const createMessage = async (req: AuthenticatedRequest, res: Response) =>
     if (!caseItem) {
       return res.status(404).json({ success: false, error: 'Case folder not found' });
     }
+    const visible = await getVisibleCases(req.user!);
+    if (!visible.some((c: any) => c.id === caseItem.id)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: you do not have access to this case' });
+    }
 
     // Format current local date time string YYYY-MM-DD HH:MM matching types
     const now = new Date();
     const timestampStr = now.toISOString().replace('T', ' ').substring(0, 16);
 
     const resolvedRole = req.user?.role || result.data.senderRole;
-    const resolvedName = result.data.senderName;
+    // The sender is always the authenticated user; a client-supplied name is never trusted.
+    const resolvedName = req.user?.name || result.data.senderName;
 
     const newMessage = await prisma.message.create({
       data: {

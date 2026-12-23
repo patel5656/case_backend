@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/authMiddleware.js';
 import { prisma } from '../config/db.js';
 import { z } from 'zod';
+import { getVisibleCases } from '../services/accessService.js';
 
 const createPaymentSchema = z.object({
   caseId: z.string(),
@@ -23,7 +24,10 @@ const updatePaymentSchema = z.object({
 export const getPayments = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { caseId } = req.query;
-    const whereClause = caseId ? { caseId: String(caseId) } : {};
+    // Only payments on cases the caller may see (clients: their own case only).
+    const visibleIds = (await getVisibleCases(req.user!)).map((c: any) => c.id);
+    if (caseId && !visibleIds.includes(String(caseId))) return res.json({ success: true, data: [] });
+    const whereClause = { caseId: { in: caseId ? [String(caseId)] : visibleIds } };
 
     const payments = await prisma.payment.findMany({
       where: whereClause,
