@@ -2,6 +2,15 @@ import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/authMiddleware.js';
 import { prisma } from '../config/db.js';
 import { z } from 'zod';
+import { WORKFLOW_STAGE_COUNT } from '../config/workflow.js';
+import { isAdminRole } from '../config/permissions.js';
+import { findCaseByRef, getCaseAccess, namesMatch, isUnassigned } from '../services/accessService.js';
+import { parseNotes, applyNotesUpdate, sanitizeIncomingStaffNotes } from '../services/notesService.js';
+import { checkStageTransition } from '../services/reviewGateService.js';
+import { writeAudit } from '../services/auditService.js';
+import { requestBaseUrl, withSignedUrl } from '../services/fileAccessService.js';
+
+const CASE_PRIORITIES = ['Low', 'Medium', 'High', 'Urgent'] as const;
 
 const createCaseSchema = z.object({
   clientId: z.string(),
@@ -13,17 +22,24 @@ const createCaseSchema = z.object({
   targetFilingDate: z.string().optional().nullable().transform(val => (val && val.trim().length > 0 ? val.trim() : '')),
   uscisServiceCenter: z.enum(['Nebraska (NSC)', 'Texas (TSC)']).optional().default('Nebraska (NSC)'),
   premiumProcessing: z.boolean().optional().default(false),
-  title: z.string().min(2).optional(),
-  priority: z.string().optional().nullable(),
-  status: z.string().optional().nullable(),
+  title: z.string().trim().min(2).max(255).optional(),
+  priority: z.preprocess(
+    v => (typeof v === 'string' ? (v.trim() === '' ? undefined : CASE_PRIORITIES.find(p => p.toLowerCase() === v.trim().toLowerCase()) ?? v) : v),
+    z.enum(CASE_PRIORITIES).optional().nullable()
+  ),
+  status: z.preprocess(
+    v => (typeof v === 'string' ? (v.trim() === '' ? undefined : v.trim()) : v),
+    z.string().max(50).optional().nullable()
+  ),
   notes: z.string().optional().nullable()
 });
 
 const updateStageSchema = z.object({
-  stageId: z.coerce.number().int().min(1).max(50).optional(),
-  stage: z.coerce.number().int().min(1).max(50).optional(),
-  newStageId: z.coerce.number().int().min(1).max(50).optional(),
-  newStage: z.coerce.number().int().min(1).max(50).optional()
+  stageId: z.coerce.number().int().min(1).max(WORKFLOW_STAGE_COUNT).optional(),
+  stage: z.coerce.number().int().min(1).max(WORKFLOW_STAGE_COUNT).optional(),
+  newStageId: z.coerce.number().int().min(1).max(WORKFLOW_STAGE_COUNT).optional(),
+  newStage: z.coerce.number().int().min(1).max(WORKFLOW_STAGE_COUNT).optional(),
+  overrideReviewGate: z.boolean().optional()
 });
 
 const generateUniqueCaseNumber = async (txOrPrisma: any, category: string = 'NIW'): Promise<string> => {
@@ -46,21 +62,33 @@ const generateUniqueCaseNumber = async (txOrPrisma: any, category: string = 'NIW
   return caseNumber;
 };
 
-export const formatCaseResponse = (caseItem: any) => {
+/**
+ * Shapes a case for the API. `notes` is always the plain staff-notes text (the column may hold
+ * a JSON envelope, see notesService); workflow data is exposed separately as `workflowTasks`.
+ * Clients never receive internal staff notes.
+ */
+export const formatCaseResponse = (caseItem: any, viewerRole?: string, baseUrl?: string) => {
   if (!caseItem) return caseItem;
-  let workflowTasks = null;
-  if (caseItem.notes) {
-    try {
-      const parsed = JSON.parse(caseItem.notes);
-      if (parsed?.workflowTasks && Array.isArray(parsed.workflowTasks)) {
-        workflowTasks = parsed.workflowTasks;
-      }
-    } catch {}
-  }
+  const parsed = parseNotes(caseItem.notes);
+  const isClient = (viewerRole || '').toLowerCase() === 'client';
   return {
     ...caseItem,
-    workflowTasks
+    notes: isClient ? null : (parsed.staffNotes || null),
+    workflowTasks: parsed.workflowTasks,
+    // Local upload links are signed per response so documents embedded in case payloads stay viewable.
+    ...(baseUrl && Array.isArray(caseItem.documents)
+      ? { documents: caseItem.documents.map((d: any) => withSignedUrl(d, baseUrl)) }
+      : {})
   };
+};
+
+/** Cases a staff member may SEE: admins all; writer/reviewer their own plus unassigned. */
+const canViewCase = (user: { name: string; role: string }, c: any): boolean => {
+  const role = (user.role || '').toLowerCase();
+  if (isAdminRole(role)) return true;
+  if (role === 'writer') return namesMatch(c.assignedWriter, user.name) || isUnassigned(c.assignedWriter);
+  if (role === 'reviewer') return namesMatch(c.assignedReviewer, user.name) || isUnassigned(c.assignedReviewer);
+  return false;
 };
 
 export const getCases = async (req: Request, res: Response) => {
@@ -82,15 +110,9 @@ export const getCases = async (req: Request, res: Response) => {
         whereClause.clientId = client.id;
       }
     } else if (userRole === 'writer') {
-      const dbUser = await prisma.user.findUnique({ where: { id: user?.id } });
-      const writerName = dbUser?.name || 'Drafter';
-      whereClause.OR = [
-        { assignedWriter: { contains: writerName } },
-        { assignedWriter: { contains: 'Drafter' } },
-        { assignedWriter: { contains: 'Petition Drafter' } },
-        { assignedWriter: null },
-        { assignedWriter: '' }
-      ];
+      whereClause.OR = [{ assignedWriter: user?.name }, { assignedWriter: null }, { assignedWriter: '' }];
+    } else if (userRole === 'reviewer') {
+      whereClause.OR = [{ assignedReviewer: user?.name }, { assignedReviewer: null }, { assignedReviewer: '' }];
     }
 
     // 2. Risk Level filter
@@ -141,7 +163,9 @@ export const getCases = async (req: Request, res: Response) => {
       orderBy: { lastUpdated: 'desc' }
     });
 
-    return res.json({ success: true, data: cases.map(formatCaseResponse) });
+    // Exact-name filter in code as well (DB collation may be loose); admins/clients unaffected.
+    const visible = cases.filter((c: any) => userRole === 'client' || canViewCase({ name: user?.name || '', role: userRole }, c));
+    return res.json({ success: true, data: visible.map((c: any) => formatCaseResponse(c, userRole, requestBaseUrl(req))) });
   } catch (error: any) {
     console.error('[CASE DEBUG] Error in getCases:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to fetch cases' });
@@ -170,7 +194,7 @@ export const getMyCase = async (req: AuthenticatedRequest, res: Response) => {
       if (!fallbackCase) {
         return res.status(404).json({ success: false, error: 'No case found' });
       }
-      return res.json({ success: true, data: formatCaseResponse(fallbackCase) });
+      return res.json({ success: true, data: formatCaseResponse(fallbackCase, req.user?.role, requestBaseUrl(req)) });
     }
 
     // Find the most recent case for this client
@@ -200,7 +224,7 @@ export const getMyCase = async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
-    return res.json({ success: true, data: formatCaseResponse(myCase) });
+    return res.json({ success: true, data: formatCaseResponse(myCase, req.user?.role, requestBaseUrl(req)) });
   } catch (error: any) {
     console.error('Error in getMyCase:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -243,7 +267,11 @@ export const getCaseById = async (req: AuthenticatedRequest, res: Response) => {
       }
     }
 
-    return res.json({ success: true, data: formatCaseResponse(caseItem) });
+    if (userRole !== 'client' && !canViewCase({ name: req.user?.name || '', role: userRole || '' }, caseItem)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: You do not have access to this case' });
+    }
+
+    return res.json({ success: true, data: formatCaseResponse(caseItem, userRole, requestBaseUrl(req)) });
   } catch (error: any) {
     console.error('Error in getCaseById:', error);
     return res.status(500).json({ success: false, error: error.message });
@@ -302,7 +330,10 @@ export const createCase = async (req: AuthenticatedRequest, res: Response) => {
           targetFilingDate: targetFilingDate !== undefined ? targetFilingDate : existingAutoCase.targetFilingDate,
           uscisServiceCenter: uscisServiceCenter || existingAutoCase.uscisServiceCenter,
           premiumProcessing: premiumProcessing !== undefined ? Boolean(premiumProcessing) : existingAutoCase.premiumProcessing,
-          notes: notes || existingAutoCase.notes
+          notes: notes || existingAutoCase.notes,
+          ...(title ? { title } : {}),
+          ...(priority ? { priority } : {}),
+          ...(status ? { status } : {})
         },
         include: {
           client: true,
@@ -330,7 +361,10 @@ export const createCase = async (req: AuthenticatedRequest, res: Response) => {
         uscisServiceCenter: uscisServiceCenter || 'Nebraska (NSC)',
         premiumProcessing: Boolean(premiumProcessing),
         currentStage: 1,
-        notes: notes || null
+        notes: notes || null,
+        title: title || null,
+        priority: priority || 'Medium',
+        status: status || 'Draft'
       },
       include: {
         client: true,
@@ -348,41 +382,86 @@ export const createCase = async (req: AuthenticatedRequest, res: Response) => {
   }
 };
 
+const CASE_INCLUDE = { client: true, documents: true, recommenders: true, payments: true, messages: true };
+
+/**
+ * Writes case fields and (optionally) a notes change in one compare-and-set update, so a
+ * concurrent staff-notes save and workflow-tasks save cannot silently erase each other.
+ */
+const saveCase = async (
+  caseId: string,
+  data: any,
+  notesUpdate: { staffNotes?: string; workflowTasks?: any[] } | null
+) => {
+  if (!notesUpdate) {
+    return prisma.case.update({ where: { id: caseId }, data, include: CASE_INCLUDE });
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = await prisma.case.findUnique({ where: { id: caseId } });
+    if (!current) return null;
+    const result = await prisma.case.updateMany({
+      where: { id: caseId, notes: current.notes },
+      data: { ...data, notes: applyNotesUpdate(current.notes, notesUpdate) }
+    });
+    if (result.count === 1) {
+      return prisma.case.findUnique({ where: { id: caseId }, include: CASE_INCLUDE });
+    }
+  }
+  throw new Error('CONCURRENT_UPDATE');
+};
+
+const parseStage = (v: any): number | null => {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= WORKFLOW_STAGE_COUNT ? n : null;
+};
+
 export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const existing = await prisma.case.findFirst({
-      where: {
-        OR: [{ id }, { caseNumber: id }]
-      }
-    });
-
+    const user = req.user!;
+    const existing = await findCaseByRef(id);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Case not found' });
     }
 
+    const access = await getCaseAccess(user, existing);
+    if (!access.staff) {
+      return res.status(403).json({ success: false, error: 'Forbidden: you are not assigned to this case' });
+    }
+
     const {
-      petitionCategory,
-      fieldCategory,
-      currentStage,
-      assignedWriter,
-      assignedReviewer,
-      riskLevel,
-      targetFilingDate,
-      uscisServiceCenter,
-      premiumProcessing,
-      dhanasarProngs,
-      eb1aCriteria,
-      notes,
-      workflowTasks
+      petitionCategory, fieldCategory, currentStage, assignedWriter, assignedReviewer,
+      riskLevel, targetFilingDate, uscisServiceCenter, premiumProcessing, dhanasarProngs,
+      eb1aCriteria, notes, workflowTasks, overrideReviewGate
     } = req.body;
 
+    if (!access.admin) {
+      const changesAssignment =
+        (assignedWriter !== undefined && !namesMatch(assignedWriter, existing.assignedWriter)) ||
+        (assignedReviewer !== undefined && !namesMatch(assignedReviewer, existing.assignedReviewer));
+      if (changesAssignment) {
+        return res.status(403).json({ success: false, error: 'Forbidden: only administrators can change case assignments' });
+      }
+    }
+
     const updateData: any = {};
+    if (currentStage !== undefined) {
+      const stage = parseStage(currentStage);
+      if (stage === null) {
+        return res.status(400).json({ success: false, error: `currentStage must be an integer between 1 and ${WORKFLOW_STAGE_COUNT}` });
+      }
+      if (stage !== existing.currentStage) {
+        const gate = await checkStageTransition(existing, stage, user, overrideReviewGate === true);
+        if (!gate.allowed) return res.status(gate.status).json({ success: false, error: gate.error });
+        updateData.currentStage = stage;
+      }
+    }
     if (petitionCategory !== undefined) updateData.petitionCategory = petitionCategory;
     if (fieldCategory !== undefined) updateData.fieldCategory = fieldCategory;
-    if (currentStage !== undefined) updateData.currentStage = Number(currentStage);
-    if (assignedWriter !== undefined) updateData.assignedWriter = assignedWriter;
-    if (assignedReviewer !== undefined) updateData.assignedReviewer = assignedReviewer;
+    if (access.admin) {
+      if (assignedWriter !== undefined) updateData.assignedWriter = assignedWriter;
+      if (assignedReviewer !== undefined) updateData.assignedReviewer = assignedReviewer;
+    }
     if (riskLevel !== undefined) updateData.riskLevel = riskLevel;
     if (targetFilingDate !== undefined) updateData.targetFilingDate = targetFilingDate;
     if (uscisServiceCenter !== undefined) updateData.uscisServiceCenter = uscisServiceCenter;
@@ -391,40 +470,28 @@ export const updateCase = async (req: AuthenticatedRequest, res: Response) => {
     if (eb1aCriteria !== undefined) updateData.eb1aCriteria = eb1aCriteria;
     if (req.body.status !== undefined) updateData.status = req.body.status;
     if (req.body.priority !== undefined) updateData.priority = req.body.priority;
-    if (workflowTasks !== undefined && Array.isArray(workflowTasks)) {
-      let existingNotesObj: any = {};
-      if (existing.notes) {
-        try {
-          existingNotesObj = JSON.parse(existing.notes);
-        } catch {
-          existingNotesObj = { rawNotes: existing.notes };
-        }
-      }
-      updateData.notes = JSON.stringify({
-        ...existingNotesObj,
-        workflowTasks,
-        lastUpdated: new Date().toISOString()
-      });
-    } else if (notes !== undefined) {
-      updateData.notes = notes;
+
+    const notesUpdate: { staffNotes?: string; workflowTasks?: any[] } = {};
+    if (workflowTasks !== undefined && Array.isArray(workflowTasks)) notesUpdate.workflowTasks = workflowTasks;
+    if (notes !== undefined) notesUpdate.staffNotes = sanitizeIncomingStaffNotes(notes);
+
+    const updated = await saveCase(existing.id, updateData, Object.keys(notesUpdate).length ? notesUpdate : null);
+    if (!updated) return res.status(404).json({ success: false, error: 'Case not found' });
+
+    if (updateData.currentStage !== undefined) {
+      void writeAudit('CASE_STAGE_CHANGED', user.email, `Case ${existing.caseNumber}: stage ${existing.currentStage} -> ${updateData.currentStage}`);
+    }
+    if (notesUpdate.staffNotes !== undefined) {
+      void writeAudit('CASE_NOTES_UPDATED', user.email, `Case ${existing.caseNumber}: staff notes updated`);
     }
 
-    const updated = await prisma.case.update({
-      where: { id: existing.id },
-      data: updateData,
-      include: {
-        client: true,
-        documents: true,
-        recommenders: true,
-        payments: true,
-        messages: true
-      }
-    });
-
-    return res.json({ success: true, data: formatCaseResponse(updated) });
+    return res.json({ success: true, data: formatCaseResponse(updated, user.role, requestBaseUrl(req)) });
   } catch (error: any) {
+    if (error?.message === 'CONCURRENT_UPDATE') {
+      return res.status(409).json({ success: false, error: 'The case was modified at the same time. Please retry.' });
+    }
     console.error('Error in updateCase:', error);
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: 'Failed to update case' });
   }
 };
 
@@ -437,27 +504,28 @@ export const updateStage = async (req: AuthenticatedRequest, res: Response) => {
 
   const newStage = parseResult.data.stageId ?? parseResult.data.stage ?? parseResult.data.newStageId ?? parseResult.data.newStage;
   if (newStage === undefined || isNaN(newStage)) {
-    return res.status(400).json({ success: false, error: 'stageId is required and must be a number between 1 and 50' });
+    return res.status(400).json({ success: false, error: `stageId is required and must be a number between 1 and ${WORKFLOW_STAGE_COUNT}` });
   }
 
   try {
-    const existing = await prisma.case.findFirst({
-      where: {
-        OR: [
-          { caseNumber },
-          { id: caseNumber }
-        ]
-      }
-    });
-
+    const user = req.user!;
+    const existing = await findCaseByRef(caseNumber);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Case not found' });
     }
 
+    const access = await getCaseAccess(user, existing);
+    if (!access.staff) {
+      return res.status(403).json({ success: false, error: 'Forbidden: you are not assigned to this case' });
+    }
+
     const stageNum = Number(newStage);
-    const updateData: any = {
-      currentStage: stageNum
-    };
+    const gate = await checkStageTransition(existing, stageNum, user, parseResult.data.overrideReviewGate === true);
+    if (!gate.allowed) {
+      return res.status(gate.status).json({ success: false, error: gate.error });
+    }
+
+    const updateData: any = { currentStage: stageNum };
     if (stageNum === 6) {
       updateData.status = 'Completed';
     } else if (stageNum === 7) {
@@ -466,22 +534,12 @@ export const updateStage = async (req: AuthenticatedRequest, res: Response) => {
       updateData.status = 'In Progress';
     }
 
-    const updatedCase = await prisma.case.update({
-      where: { id: existing.id },
-      data: updateData,
-      include: {
-        client: true,
-        documents: true,
-        recommenders: true,
-        payments: true,
-        messages: true
-      }
-    });
-
-    return res.json({ success: true, data: formatCaseResponse(updatedCase) });
+    const updatedCase = await prisma.case.update({ where: { id: existing.id }, data: updateData, include: CASE_INCLUDE });
+    void writeAudit('CASE_STAGE_CHANGED', user.email, `Case ${existing.caseNumber}: stage ${existing.currentStage} -> ${stageNum}`);
+    return res.json({ success: true, data: formatCaseResponse(updatedCase, user.role, requestBaseUrl(req)) });
   } catch (error: any) {
     console.error('Error in updateStage:', error);
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: 'Failed to update stage' });
   }
 };
 
@@ -831,85 +889,60 @@ export const getRecommendersByCase = async (req: AuthenticatedRequest, res: Resp
 export const updateWorkflowTasks = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const { workflowTasks, stageGroups, tasks, currentStage } = req.body;
+    const user = req.user!;
+    const { workflowTasks, stageGroups, tasks, currentStage, overrideReviewGate } = req.body;
 
     const tasksToSave = workflowTasks || stageGroups || tasks;
     if (!tasksToSave || !Array.isArray(tasksToSave)) {
       return res.status(400).json({ success: false, error: 'workflowTasks must be an array of stage groups' });
     }
 
-    const existing = await prisma.case.findFirst({
-      where: {
-        OR: [{ id }, { caseNumber: id }]
-      },
-      include: { client: true }
-    });
-
+    const existing = await findCaseByRef(id);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Case not found' });
     }
 
-    // Role-based authorization:
-    // If client: verify that logged-in user owns this case
-    if (req.user?.role === 'client') {
-      const clientRecord = await prisma.client.findUnique({
-        where: { email: req.user.email }
-      });
-      if (!clientRecord || existing.clientId !== clientRecord.id) {
-        return res.status(403).json({ success: false, error: 'Unauthorized: You can only update tasks for your own case' });
+    const access = await getCaseAccess(user, existing);
+    const isClient = user.role === 'client';
+    if (isClient ? !access.clientOwner : !access.staff) {
+      return res.status(403).json({ success: false, error: isClient
+        ? 'Unauthorized: You can only update tasks for your own case'
+        : 'Forbidden: you are not assigned to this case' });
+    }
+
+    const updatePayload: any = {};
+    // Clients may tick their own checklist but can never move the case between stages.
+    if (!isClient && currentStage !== undefined) {
+      const stage = parseStage(currentStage);
+      if (stage === null) {
+        return res.status(400).json({ success: false, error: `currentStage must be an integer between 1 and ${WORKFLOW_STAGE_COUNT}` });
       }
-    } else {
-      // Staff roles: superadmin, admin, writer, reviewer are allowed
-      const allowedRoles = ['superadmin', 'admin', 'writer', 'reviewer'];
-      if (!req.user?.role || !allowedRoles.includes(req.user.role.toLowerCase())) {
-        return res.status(403).json({ success: false, error: 'Unauthorized: Insufficient permissions' });
+      if (stage !== existing.currentStage) {
+        const gate = await checkStageTransition(existing, stage, user, overrideReviewGate === true);
+        if (!gate.allowed) return res.status(gate.status).json({ success: false, error: gate.error });
+        updatePayload.currentStage = stage;
       }
     }
 
-    // Parse existing notes to preserve other metadata if present
-    let existingNotesObj: any = {};
-    if (existing.notes) {
-      try {
-        existingNotesObj = JSON.parse(existing.notes);
-      } catch {
-        existingNotesObj = { rawNotes: existing.notes };
-      }
+    // Only the workflowTasks key of the notes envelope changes; staff notes are preserved.
+    const updated = await saveCase(existing.id, updatePayload, { workflowTasks: tasksToSave });
+    if (!updated) return res.status(404).json({ success: false, error: 'Case not found' });
+
+    if (updatePayload.currentStage !== undefined) {
+      void writeAudit('CASE_STAGE_CHANGED', user.email, `Case ${existing.caseNumber}: stage ${existing.currentStage} -> ${updatePayload.currentStage}`);
     }
 
-    const updatedNotes = JSON.stringify({
-      ...existingNotesObj,
+    return res.json({
+      success: true,
+      data: formatCaseResponse(updated, user.role, requestBaseUrl(req)),
       workflowTasks: tasksToSave,
-      lastUpdated: new Date().toISOString()
-    });
-
-    const updatePayload: any = {
-      notes: updatedNotes
-    };
-
-    if (currentStage !== undefined && !isNaN(Number(currentStage))) {
-      updatePayload.currentStage = Number(currentStage);
-    }
-
-    const updated = await prisma.case.update({
-      where: { id: existing.id },
-      data: updatePayload,
-      include: {
-        client: true,
-        documents: true,
-        recommenders: true,
-        payments: true,
-        messages: true
-      }
-    });
-
-    return res.json({ 
-      success: true, 
-      data: formatCaseResponse(updated), 
-      workflowTasks: tasksToSave, 
-      message: 'Workflow tasks updated successfully' 
+      message: 'Workflow tasks updated successfully'
     });
   } catch (error: any) {
+    if (error?.message === 'CONCURRENT_UPDATE') {
+      return res.status(409).json({ success: false, error: 'The case was modified at the same time. Please retry.' });
+    }
     console.error('Error in updateWorkflowTasks:', error);
-    return res.status(500).json({ success: false, error: error.message || 'Failed to update workflow tasks' });
+    return res.status(500).json({ success: false, error: 'Failed to update workflow tasks' });
   }
 };

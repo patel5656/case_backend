@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { prisma } from '../config/db.js';
 import { z } from 'zod';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 
 const createClientSchema = z.object({
   name: z.string().min(2).max(100),
@@ -23,7 +24,7 @@ const createClientSchema = z.object({
   passportNumber: z.string().optional().nullable().transform(val => val || null),
   clientCategory: z.string().optional().nullable().transform(val => val || null),
   notes: z.string().optional().nullable().transform(val => val || null),
-  password: z.string().optional().nullable().transform(val => (val && val.length >= 6) ? val : "password123"),
+  password: z.string().optional().nullable().transform(val => (val && val.length >= 6) ? val : undefined),
   assignedWriter: z.string().optional().nullable(),
   assignedReviewer: z.string().optional().nullable()
 });
@@ -89,8 +90,11 @@ export const createClient = async (req: Request, res: Response) => {
     const creatorEmail = (req as any).user?.email || 'unknown';
     const notesWithCreator = (result.data.notes || '') + `\n[Created By: ${creatorEmail}]`;
 
-    const passwordVal = result.data.password || 'password123';
-    const passwordHash = await bcrypt.hash(passwordVal, 10);
+    // A manually supplied password is honoured. Otherwise NO usable password is created: the account
+    // gets a random secret that nobody (including the API caller) ever sees, and the client sets
+    // their own through the normal "Forgot Password" OTP flow.
+    const passwordSetupRequired = !result.data.password;
+    const passwordHash = await bcrypt.hash(result.data.password || crypto.randomBytes(32).toString('hex'), 10);
 
     const newClient = await prisma.$transaction(async (tx) => {
       // 1. Create client profile
@@ -174,7 +178,12 @@ export const createClient = async (req: Request, res: Response) => {
       paperCount: newClient.publicationsCount,
       patentCount: newClient.patentsCount
     };
-    return res.status(201).json({ success: true, data: mapped });
+    return res.status(201).json({
+      success: true,
+      data: mapped,
+      passwordSetupRequired,
+      ...(passwordSetupRequired ? { message: 'Client created without a password. The client must use "Forgot Password" with their email to set one.' } : {})
+    });
   } catch (error: any) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -236,6 +245,7 @@ export const updateClient = async (req: Request, res: Response) => {
         if (result.data.email) updateData.email = result.data.email;
         if (result.data.password) {
           updateData.password = await bcrypt.hash(result.data.password, 10);
+          updateData.passwordChangedAt = new Date(); // invalidates the client's existing sessions
         }
         await tx.user.update({
           where: { id: user.id },
@@ -245,8 +255,8 @@ export const updateClient = async (req: Request, res: Response) => {
         // If user record wasn't found (legacy client), create it now so they can log in
         const userEmail = result.data.email || existing.email;
         const userName = result.data.name || existing.name;
-        const passVal = result.data.password || 'password123';
-        const passwordHash = await bcrypt.hash(passVal, 10);
+        // No predictable default: unusable random secret unless one was supplied; client uses Forgot Password.
+        const passwordHash = await bcrypt.hash(result.data.password || crypto.randomBytes(32).toString('hex'), 10);
         await tx.user.create({
           data: {
             name: userName,

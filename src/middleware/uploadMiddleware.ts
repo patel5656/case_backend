@@ -7,5 +7,6 @@ export const upload = multer({
   storage,
   limits: {
     fileSize: 10 * 1024 * 1024, // Limit uploads to 10MB
+    files: 10,                  // at most 10 files per request
   },
 });

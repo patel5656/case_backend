@@ -41,11 +41,11 @@ export const getReportStats = async (req: AuthenticatedRequest, res: Response) =
 
     // Compute simple stage group totals
     const stageBreakdown = {
-      intake: cases.filter(c => c.currentStage <= 2).length,
-      evaluation: cases.filter(c => c.currentStage >= 3 && c.currentStage <= 5).length,
-      evidence: cases.filter(c => c.currentStage >= 6 && c.currentStage <= 8).length,
-      drafting: cases.filter(c => c.currentStage >= 9 && c.currentStage <= 12).length,
-      filing: cases.filter(c => c.currentStage >= 13).length,
+      intake: cases.filter(c => c.currentStage <= 1).length,      // 1 Onboarding
+      evaluation: cases.filter(c => c.currentStage === 2).length, // 2 Strategy
+      evidence: cases.filter(c => c.currentStage === 3).length,   // 3 Forms
+      drafting: cases.filter(c => c.currentStage === 4).length,   // 4 Drafting & Review
+      filing: cases.filter(c => c.currentStage >= 5).length,      // 5-7 Final Package, Filed, I-485
     };
 
     return res.json({

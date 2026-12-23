@@ -1,22 +1,17 @@
 import { Router } from 'express';
 import { getTasks, createTask, updateTask, deleteTask } from '../controllers/taskController.js';
 import { authMiddleware } from '../middleware/authMiddleware.js';
+import { roleMiddleware } from '../middleware/roleMiddleware.js';
 
 const router = Router();
 
-// Apply auth middleware to protect all task routes
+// All roles may reach the task API; the controller enforces assignment / ownership rules.
 router.use(authMiddleware);
+router.use(roleMiddleware(['superadmin', 'admin', 'writer', 'reviewer', 'client']));
 
-// GET /api/tasks - List tasks (can filter by caseId)
-router.get('/', getTasks);
-
-// POST /api/tasks - Create a new task
-router.post('/', createTask);
-
-// PATCH /api/tasks/:id - Update task completion or metadata
-router.patch('/:id', updateTask);
-
-// DELETE /api/tasks/:id - Delete a task
-router.delete('/:id', deleteTask);
+router.get('/', getTasks);               // read-only, role-scoped
+router.post('/', createTask);            // admin, or writer/reviewer assigned to the case
+router.patch('/:id', updateTask);        // full edit: admin / case staff; status only: assignee
+router.delete('/:id', deleteTask);       // admin / case staff
 
 export default router;

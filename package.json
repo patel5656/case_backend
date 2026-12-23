@@ -8,7 +8,9 @@
     "build": "prisma generate && tsc",
     "start": "npx prisma db push --accept-data-loss && node dist/app.js",
     "dev": "tsx watch src/app.ts",
-    "seed": "tsx src/config/seedRun.ts"
+    "seed": "tsx src/config/seedRun.ts",
+    "test": "tsx --test \"tests/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
   },
   "prisma": {
     "seed": "tsx src/config/seedRun.ts"
